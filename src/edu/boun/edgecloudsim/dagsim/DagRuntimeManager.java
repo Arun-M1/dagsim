@@ -1,6 +1,9 @@
 package edu.boun.edgecloudsim.dagsim;
 
 import com.google.gson.JsonObject;
+import org.cloudbus.cloudsim.Datacenter;
+import org.cloudbus.cloudsim.Host;
+import org.cloudbus.cloudsim.Vm;
 import org.cloudbus.cloudsim.core.CloudSim;
 import org.cloudbus.cloudsim.core.SimEntity;
 import org.cloudbus.cloudsim.core.SimEvent;
@@ -16,6 +19,7 @@ import java.util.Set;
 import edu.boun.edgecloudsim.core.SimManager;
 import edu.boun.edgecloudsim.core.SimSettings;
 import edu.boun.edgecloudsim.dagsim.scheduling.ClusterState;
+import edu.boun.edgecloudsim.dagsim.scheduling.QueueSnapshot;
 import edu.boun.edgecloudsim.dagsim.scheduling.RemoteRLPolicy;
 import edu.boun.edgecloudsim.dagsim.scheduling.TaskContext;
 import edu.boun.edgecloudsim.edge_orchestrator.DagAwareOrchestrator;
@@ -44,6 +48,8 @@ public class DagRuntimeManager extends SimEntity {
     private Map<Long, String[]> cloudletToDagMap = new HashMap<>();
     private Map<String, Double> dagCostSoFar = new HashMap<>();
     private Map<String, EstimatedReward> estimatedRewardsByTask = new HashMap<>();
+    private final Map<String, QueueSnapshot> queueSnapshots = new HashMap<>();
+    private final Map<String, String> decisionSources = new HashMap<>();
     private Map<String, Double> estimatedAvailableVmTimes = new HashMap<>();
 
     // Singleton instance for global callbacks
@@ -52,8 +58,10 @@ public class DagRuntimeManager extends SimEntity {
     private PrintWriter taskLogWriter;
     private PrintWriter dagLogWriter;
     private PrintWriter rewardLogWriter;
+    private PrintWriter comparisonLogWriter;
     private long totalDagRunTimeMs = 0; // Track total runtime across all DAGs
     private int dagsArrivedCount = 0; // DAG_SUBMIT events actually processed
+    private long schedulingDecisionCount = 0;
     private int successfullyCompletedDagsCount = 0; // DAGs where all tasks completed without any failure
     private Set<String> failedDagIds = new HashSet<>(); // DAGs that had at least one task failure
     private final Set<String> dagsWithScheduledTasks = new HashSet<>(); // DAGs that reached scheduling path
@@ -72,6 +80,8 @@ public class DagRuntimeManager extends SimEntity {
 
     private boolean rlDecisionInFlight = false;
     private final java.util.Queue<TaskRecord> pendingReadyTasks = new java.util.LinkedList<>();
+    private EstimatedReward terminalEstimate;
+    private TaskRecord terminalTask;
 
     private static class RewardBounds {
         String normalization;
@@ -139,8 +149,10 @@ public class DagRuntimeManager extends SimEntity {
         double dcWaitMs;
         double responseDoneMs;
         double endToEndLatencyMs;
-        boolean sentToAgent;
+        boolean feedbackRecorded;
+        boolean budgetViolated;
         RemoteRLPolicy.DecisionTrace trace;
+        JsonObject comparisonLog;
     }
 
     public DagRuntimeManager(String name, List<DagRecord> dags) {
@@ -152,6 +164,9 @@ public class DagRuntimeManager extends SimEntity {
             this.taskLogWriter = new PrintWriter(new FileWriter("task_log.csv"));
             this.dagLogWriter = new PrintWriter(new FileWriter("dag_summary.csv"));
             this.rewardLogWriter = new PrintWriter(new FileWriter("reward_log.csv"));
+            if ("1".equals(System.getenv("DAGSIM_ESTIMATE_ACTUAL_LOG"))) {
+                this.comparisonLogWriter = new PrintWriter(new FileWriter("estimate_actual.log"));
+            }
         } catch (IOException e) {
             throw new RuntimeException("Failed to open DAG log files", e);
         }
@@ -159,10 +174,32 @@ public class DagRuntimeManager extends SimEntity {
         writeDagLogHeader();
         writeRewardLogHeader();
         instance = this;
+        // Local policies have no Python /act response to initialize reward normalization.
+        SimSettings ss = SimSettings.getInstance();
+        boolean usesReference = usesRewardReference(ss.getRlRewardNormalization());
+        setRuntimeRewardNormalization(ss.getRlRewardNormalization(),
+                usesReference ? 0.0 : ss.getRlLatencyMinMs(),
+                usesReference ? ss.getRlLatencyReferenceMs() : ss.getRlLatencyMaxMs(),
+                ss.getRlLatencyMeanMs(), ss.getRlLatencyStdMs(),
+                usesReference ? 0.0 : ss.getRlCostMin(),
+                usesReference ? ss.getRlCostReference() : ss.getRlCostMax(),
+                ss.getRlCostMean(), ss.getRlCostStd());
     }
 
     public static DagRuntimeManager getInstance() {
         return instance;
+    }
+
+    public void recordDecisionSource(String dagId, String taskId, String source) {
+        if (dagId != null && taskId != null) {
+            decisionSources.put(taskKey(dagId, taskId), source);
+        }
+    }
+
+    public void recordQueueSnapshot(String dagId, String taskId, ClusterState state) {
+        if (dagId != null && taskId != null && state != null && state.vms != null) {
+            queueSnapshots.put(taskKey(dagId, taskId), new QueueSnapshot(state));
+        }
     }
 
     @Override
@@ -190,6 +227,10 @@ public class DagRuntimeManager extends SimEntity {
         setRuntimeRewardNormalization("minmax", latencyMinMs, latencyMaxMs, 0.0, 1.0, costMin, costMax, 0.0, 1.0);
     }
 
+    private static boolean usesRewardReference(String mode) {
+        return "soft_saturation".equals(mode) || "linear".equals(mode);
+    }
+
     public void setRuntimeRewardNormalization(String normalization, double latencyMinMs, double latencyMaxMs,
             double latencyMeanMs, double latencyStdMs, double costMin, double costMax,
             double costMean, double costStd) {
@@ -198,8 +239,12 @@ public class DagRuntimeManager extends SimEntity {
             mode = normalization.trim().toLowerCase();
         }
 
-        if (!"minmax".equals(mode) && !"zscore".equals(mode)) {
+        if (!"minmax".equals(mode) && !"zscore".equals(mode) && !usesRewardReference(mode)) {
             throw new IllegalArgumentException("Unsupported reward normalization mode: " + normalization);
+        }
+        if ("linear".equals(mode) && (!Double.isFinite(latencyMaxMs) || latencyMaxMs <= 0.0
+                || !Double.isFinite(costMax) || costMax <= 0.0)) {
+            throw new IllegalArgumentException("Linear reward references must be finite and positive");
         }
 
         if (runtimeRewardBounds != null
@@ -220,17 +265,25 @@ public class DagRuntimeManager extends SimEntity {
         bounds.costStd = costStd;
         runtimeRewardBounds = bounds;
 
-        System.out.println(String.format(
-                "[RL] Runtime reward normalization set: mode=%s latency_ms %.6f..%.6f mean/std %.6f/%.6f, cost %.12f..%.12f mean/std %.12f/%.12f",
-                mode,
-                latencyMinMs,
-                latencyMaxMs,
-                latencyMeanMs,
-                latencyStdMs,
-                costMin,
-                costMax,
-                costMean,
-                costStd));
+        if (usesRewardReference(mode)) {
+            System.out.println(String.format(
+                    "[RL] Runtime reward normalization set: mode=%s latency_reference_ms %.6f, cost_reference %.12f",
+                    mode,
+                    latencyMaxMs,
+                    costMax));
+        } else {
+            System.out.println(String.format(
+                    "[RL] Runtime reward normalization set: mode=%s latency_ms %.6f..%.6f mean/std %.6f/%.6f, cost %.12f..%.12f mean/std %.12f/%.12f",
+                    mode,
+                    latencyMinMs,
+                    latencyMaxMs,
+                    latencyMeanMs,
+                    latencyStdMs,
+                    costMin,
+                    costMax,
+                    costMean,
+                    costStd));
+        }
     }
 
     public void scheduleAllDagSubmissions() {
@@ -317,6 +370,7 @@ public class DagRuntimeManager extends SimEntity {
         double readyTime = CloudSim.clock();
         task.setState(TaskRecord.TaskState.SCHEDULED);
         task.setScheduledTimeMs(readyTime * 1000.0);
+        task.setSchedulingOrder(++schedulingDecisionCount);
 
         SimSettings ss = SimSettings.getInstance();
 
@@ -366,7 +420,24 @@ public class DagRuntimeManager extends SimEntity {
         }
     }
 
-    public double recordEstimatedReward(Task cloudlet, double vmMips, int activeCloudlets, double uploadDelaySec, double downloadDelaySec) {
+    /** Estimate after upload, using the current simulation time as DC arrival. */
+    public double recordRewardAtArrival(Task cloudlet, double vmMips, int activeCloudlets, double uploadDelaySec, double downloadDelaySec) {
+        return recordEstimatedReward(cloudlet, vmMips, activeCloudlets, uploadDelaySec,
+                downloadDelaySec, CloudSim.clock() * 1000.0);
+    }
+
+    public boolean estimatesBeforeUpload() {
+        // All local policies follow estimated-reward RL timing; keep both RL modes unchanged.
+        return !usesRemoteRlPolicy() || SimSettings.getInstance().useEstimatedRlReward();
+    }
+
+    public boolean hasEstimatedReward(Task cloudlet) {
+        return estimatedRewardsByTask.containsKey(taskKey(cloudlet.getDagId(), cloudlet.getDagTaskId()));
+    }
+
+    /** Estimate using an explicit DC-arrival timestamp, including before-upload reservations. */
+    public double recordEstimatedReward(Task cloudlet, double vmMips, int activeCloudlets,
+            double uploadDelaySec, double downloadDelaySec, double taskReadyAtDcMs) {
         if (cloudlet == null || cloudlet.getDagId() == null || cloudlet.getDagTaskId() == null) {
             return 0.0;
         }
@@ -383,7 +454,6 @@ public class DagRuntimeManager extends SimEntity {
         double safeVmMips = Math.max(1e-9, vmMips); // prevent divide by 0
         double estimatedProcessingSec = cloudlet.getCloudletLength() / safeVmMips;
         double estimatedDownloadDelaySec = downloadDelaySec;
-        double taskReadyAtDcMs = CloudSim.clock() * 1000.0; //timestamp task reached DC
 
         //get information of vm from hashmap
         String vmKey = getVmKey(cloudlet.getAssociatedDatacenterId(), cloudlet.getAssociatedVmId());
@@ -419,8 +489,9 @@ public class DagRuntimeManager extends SimEntity {
         }
 
         estimatedRewardsByTask.put(taskKey(cloudlet.getDagId(), cloudlet.getDagTaskId()), estimate);
+        logTaskEstimate(cloudlet, task, dag, estimate, estimatedCosts, vmMips);
 
-        if (ss.useEstimatedRlReward() && !isOnlyRemainingActiveTask(task)) {
+        if (ss.useEstimatedRlReward()) {
             postEstimatedObservation(cloudlet, task, dag, estimate);
         }
         return estimate.dcWaitMs;
@@ -508,9 +579,9 @@ public class DagRuntimeManager extends SimEntity {
         double readyWaitMs = Math.max(0.0, task.getScheduledTimeMs() - task.getReadyTimeMs());
         double actualLatency = Math.max(0.0, task.getFinishTimeMs() - task.getScheduledTimeMs());
         EstimatedReward estimate = estimatedRewardsByTask.remove(taskKey(dagId, taskId));
-        boolean observationAlreadyPosted = estimate != null && estimate.sentToAgent;
+        boolean feedbackAlreadyRecorded = estimate != null && estimate.feedbackRecorded;
         double previousCostSoFar = dagCostSoFar.getOrDefault(dagId, 0.0);
-        if (observationAlreadyPosted) {
+        if (feedbackAlreadyRecorded) {
             previousCostSoFar = Math.max(0.0, previousCostSoFar - estimate.cost);
         }
         double newCostSoFar = previousCostSoFar + actualCost;
@@ -530,9 +601,12 @@ public class DagRuntimeManager extends SimEntity {
         if (trace == null && estimate != null) {
             trace = estimate.trace;
         }
-        if (!observationAlreadyPosted) {
+        if (!feedbackAlreadyRecorded) {
             updateRewardSummary(latencyTerm, costTerm, reward);
         }
+        logTaskActual(cloudlet, task, dag, estimate, trace, vmQueueArrivalTimeMs,
+                actualLatency, actualCost, bwCost, cpuCost, costSource,
+                latencyTerm, costTerm, budgetPenaltyApplied, reward);
         logRewardBreakdown(task, dag, actualLatency, readyWaitMs, actualCost, bwCost, cpuCost, costSource, trace, estimate,
                 newCostSoFar, latencyTerm, costTerm, budgetPenaltyApplied, reward, budgetViolated);
 
@@ -546,7 +620,7 @@ public class DagRuntimeManager extends SimEntity {
                 : 0.0;
         JsonObject nextState = buildNextStateJson(done, task, nextCostSoFar);
 
-        if (!observationAlreadyPosted) {
+        if (!feedbackAlreadyRecorded) {
             RemoteRLPolicy.postObservation(
                     ss.getRlServiceUrl(),
                     ss.getRlHttpTimeoutMs(),
@@ -562,6 +636,7 @@ public class DagRuntimeManager extends SimEntity {
 
             releaseRlDecisionPipeline();
         }
+        finishEstimatedEpisode(done);
         // cleanup mapping
         cloudletToDagMap.remove(cloudletId);
     }
@@ -579,6 +654,8 @@ public class DagRuntimeManager extends SimEntity {
 
         String dagId = ids[0];
         String taskId = ids[1];
+        queueSnapshots.remove(taskKey(dagId, taskId));
+        decisionSources.remove(taskKey(dagId, taskId));
 
         DagRecord dag = activeDags.get(dagId);
         if (dag == null) {
@@ -617,11 +694,11 @@ public class DagRuntimeManager extends SimEntity {
         // Send penalty observation to Python if an RL trace was stored for this task
         RemoteRLPolicy.DecisionTrace trace = RemoteRLPolicy.consumeTrace(dagId, taskId);
         EstimatedReward estimate = estimatedRewardsByTask.remove(taskKey(dagId, taskId));
-        boolean observationAlreadyPosted = estimate != null && estimate.sentToAgent;
+        boolean feedbackAlreadyRecorded = estimate != null && estimate.feedbackRecorded;
         if (trace == null && estimate != null) {
             trace = estimate.trace;
         }
-        if (!observationAlreadyPosted && trace != null) {
+        if (!feedbackAlreadyRecorded && trace != null) {
             SimSettings ss = SimSettings.getInstance();
             boolean done = activeDags.isEmpty() && (dagsArrivedCount >= allDags.size());
             DagRecord nextDag = done ? null : findAnyActiveDagWithPendingTask();
@@ -646,9 +723,10 @@ public class DagRuntimeManager extends SimEntity {
                     false);
         }
 
-        if (!observationAlreadyPosted) {
+        if (!feedbackAlreadyRecorded) {
             releaseRlDecisionPipeline();
         }
+        finishEstimatedEpisode(activeDags.isEmpty() && dagsArrivedCount >= allDags.size());
     }
 
 
@@ -746,53 +824,70 @@ public class DagRuntimeManager extends SimEntity {
         }
 
         estimate.trace = trace;
-        estimate.sentToAgent = true;
+        estimate.feedbackRecorded = true;
 
         double newCostSoFar = dagCostSoFar.getOrDefault(dagId, 0.0) + estimate.cost;
         dagCostSoFar.put(dagId, newCostSoFar);
         updateRewardSummary(estimate.latencyTerm, estimate.costTerm, estimate.reward);
 
+        estimate.budgetViolated = newCostSoFar > SimSettings.getInstance().getRlBudgetCost();
+        if (!hasFutureDecisions()) {
+            // The last decision may finish before older tasks. End its Gym step only
+            // when all results return, without sending a second reward for any task.
+            terminalEstimate = estimate;
+            terminalTask = task;
+            return;
+        }
+
+        sendEstimatedObservation(task, estimate, false);
+        releaseRlDecisionPipeline();
+    }
+
+    private void sendEstimatedObservation(TaskRecord task, EstimatedReward estimate, boolean done) {
         SimSettings ss = SimSettings.getInstance();
-        boolean budgetViolated = newCostSoFar > ss.getRlBudgetCost();
-        DagRecord nextDag = findAnyActiveDagWithPendingTask();
+        DagRecord nextDag = done ? null : findAnyActiveDagWithPendingTask();
         double nextCostSoFar = (nextDag != null)
                 ? dagCostSoFar.getOrDefault(nextDag.getDagId(), 0.0)
                 : 0.0;
-        JsonObject nextState = buildNextStateJson(false, task, nextCostSoFar);
+        JsonObject nextState = buildNextStateJson(done, task, nextCostSoFar);
 
         RemoteRLPolicy.postObservation(
                 ss.getRlServiceUrl(),
                 ss.getRlHttpTimeoutMs(),
-                trace,
+                estimate.trace,
                 nextState,
                 estimate.reward,
-                false,
+                done,
                 estimate.latencyMs,
                 estimate.cost,
                 nextCostSoFar,
                 ss.getRlBudgetCost(),
-                budgetViolated);
-
-        releaseRlDecisionPipeline();
+                estimate.budgetViolated);
     }
 
-    private boolean isOnlyRemainingActiveTask(TaskRecord candidate) {
+    private boolean hasFutureDecisions() {
         if (dagsArrivedCount < allDags.size()) {
-            return false;
+            return true;
         }
 
-        int unfinished = 0;
         for (DagRecord dag : activeDags.values()) {
             for (TaskRecord task : dag.getTasksById().values()) {
-                if (task.getState() != TaskRecord.TaskState.DONE) {
-                    unfinished++;
-                    if (unfinished > 1) {
-                        return false;
-                    }
+                if (task.getState() == TaskRecord.TaskState.CREATED
+                        || task.getState() == TaskRecord.TaskState.READY) {
+                    return true;
                 }
             }
         }
-        return unfinished == 1 && candidate != null && candidate.getState() != TaskRecord.TaskState.DONE;
+        return false;
+    }
+
+    private void finishEstimatedEpisode(boolean done) {
+        if (done && terminalEstimate != null) {
+            sendEstimatedObservation(terminalTask, terminalEstimate, true);
+            terminalEstimate = null;
+            terminalTask = null;
+            releaseRlDecisionPipeline();
+        }
     }
 
     private void releaseRlDecisionPipeline() {
@@ -907,11 +1002,12 @@ public class DagRuntimeManager extends SimEntity {
 
     @Override
     public void shutdownEntity() {
-        // Log all DAGs that were submitted at shutdown
+        // Log submitted DAGs that did not complete before shutdown.
         try {
             for (DagRecord dag : allDags) {
                 try {
-                    if (dag.getState() != DagRecord.DagState.CREATED) {
+                    if (dag.getState() != DagRecord.DagState.CREATED
+                            && dag.getState() != DagRecord.DagState.COMPLETE) {
                         dag.setCompleteTimeMs(CloudSim.clock() * 1000.0);
                         logDagCompletion(dag);
                     }
@@ -963,6 +1059,13 @@ public class DagRuntimeManager extends SimEntity {
                 }
             } catch (Exception e) {
             }
+            try {
+                if (comparisonLogWriter != null) {
+                    comparisonLogWriter.flush();
+                    comparisonLogWriter.close();
+                }
+            } catch (Exception e) {
+            }
         }
     }
 
@@ -981,7 +1084,7 @@ public class DagRuntimeManager extends SimEntity {
     private void writeRewardLogHeader() {
         rewardLogWriter.println(
                 // "sim_time_ms,dag_id,task_id,task_type,tier,datacenter_id,vm_id,ready_ms,scheduled_ms,start_ms,finish_ms,latency_ms,queue_wait_ms,network_ms,bw_cost,cpu_cost,actual_cost,cost_source,cost_so_far,budget,latency_term,cost_term,budget_penalty,reward,budget_violated");
-                "sim_time_ms,dag_id,task_id,task_type,tier,datacenter_id,vm_id,ready_ms,scheduled_ms,start_ms,finish_ms,ready_wait_ms,latency_ms,queue_wait_ms,network_ms,edge_total_waiting_task_count,edge_avg_waiting_tasks_per_vm,edge_max_waiting_tasks_per_vm,cloud_total_waiting_task_count,cloud_avg_waiting_tasks_per_vm,cloud_max_waiting_tasks_per_vm,selected_vm_waiting_task_count,selected_vm_total_task_count,estimated_latency_ms,estimated_cost,estimated_reward,estimate_latency_error_ms,estimate_cost_error,estimate_reward_error,estimated_upload_delay_ms,estimated_processing_time_ms,estimated_download_delay_ms,estimate_vm_active_cloudlets,task_ready_at_dc_ms,reserved_vm_id,predicted_vm_available_time_ms,reserved_vm_start_ms,reserved_vm_finish_ms,reserved_dc_wait_ms,reserved_estimated_response_done_ms,reserved_estimated_latency_ms,bw_cost,cpu_cost,actual_cost,cost_source,cost_so_far,budget,latency_term,cost_term,budget_penalty,reward,budget_violated");
+                "sim_time_ms,dag_id,task_id,task_type,tier,datacenter_id,vm_id,ready_ms,scheduled_ms,start_ms,finish_ms,ready_wait_ms,latency_ms,queue_wait_ms,network_ms,edge_total_waiting_task_count,edge_avg_waiting_tasks_per_vm,edge_max_waiting_tasks_per_vm,cloud_total_waiting_task_count,cloud_avg_waiting_tasks_per_vm,cloud_max_waiting_tasks_per_vm,selected_vm_waiting_task_count,selected_vm_total_task_count,decision_source,predicted_best_edge_latency_ms,predicted_best_cloud_latency_ms,predicted_latency_inversion_gap_ms,predicted_latency_inversion,selected_tier_is_predicted_latency_optimal,predicted_selected_tier_latency_ms,predicted_selected_tier_regret_ms,predicted_best_edge_wait_ms,predicted_best_cloud_wait_ms,predicted_best_edge_processing_ms,predicted_best_cloud_processing_ms,predicted_best_edge_network_ms,predicted_best_cloud_network_ms,predicted_best_edge_reward,predicted_best_cloud_reward,estimated_latency_ms,estimated_cost,estimated_reward,estimate_latency_error_ms,estimate_cost_error,estimate_reward_error,estimated_upload_delay_ms,estimated_processing_time_ms,estimated_download_delay_ms,estimate_vm_active_cloudlets,task_ready_at_dc_ms,reserved_vm_id,predicted_vm_available_time_ms,reserved_vm_start_ms,reserved_vm_finish_ms,reserved_dc_wait_ms,reserved_estimated_response_done_ms,reserved_estimated_latency_ms,bw_cost,cpu_cost,actual_cost,cost_source,cost_so_far,budget,latency_term,cost_term,budget_penalty,reward,budget_violated");
         rewardLogWriter.flush();
     }
 
@@ -1050,6 +1153,169 @@ public class DagRuntimeManager extends SimEntity {
         return String.format("%.6f", totalMs / count / 1000.0);
     }
 
+    private JsonObject taskComparisonContext(Task cloudlet, TaskRecord task, DagRecord dag) {
+        JsonObject entry = new JsonObject();
+        entry.addProperty("dagId", dag.getDagId());
+        entry.addProperty("taskId", task.getTaskId());
+        entry.addProperty("taskType", task.getTaskType());
+        entry.addProperty("policy", String.join(",", SimSettings.getInstance().getOrchestratorPolicies()));
+        entry.addProperty("schedulingOrder", task.getSchedulingOrder());
+        String source = decisionSources.get(taskKey(dag.getDagId(), task.getTaskId()));
+        entry.addProperty("decisionSource", source != null ? source
+                : (usesRemoteRlPolicy() ? "unknown" : entry.get("policy").getAsString()));
+        entry.addProperty("tier", cloudlet.getAssociatedDatacenterId() == SimSettings.CLOUD_DATACENTER_ID
+                ? "CLOUD" : "EDGE");
+        entry.addProperty("datacenterId", cloudlet.getAssociatedDatacenterId());
+        entry.addProperty("vmId", cloudlet.getAssociatedVmId());
+        entry.addProperty("scheduledTimeMs", task.getScheduledTimeMs());
+        return entry;
+    }
+
+    private void logTaskEstimate(Task cloudlet, TaskRecord task, DagRecord dag, EstimatedReward estimate,
+            double[] costs, double vmMips) {
+        if (comparisonLogWriter == null) {
+            return;
+        }
+        JsonObject entry = taskComparisonContext(cloudlet, task, dag);
+        entry.addProperty("lengthMI", cloudlet.getCloudletLength());
+        entry.addProperty("vmMips", vmMips);
+        JsonObject reservationInputs = new JsonObject();
+        reservationInputs.addProperty("vmAvailableMs", estimate.vmAvailableMs);
+        reservationInputs.addProperty("activeCloudlets", estimate.activeCloudlets);
+        entry.add("reservationInputs", reservationInputs);
+        QueueSnapshot queues = queueSnapshots.get(taskKey(dag.getDagId(), task.getTaskId()));
+        ClusterState.VMInfo vm = queues != null ? queues.inputForVm(estimate.vmId) : null;
+        if (vm != null) {
+            // Preserve the selected VM's raw decision-time inputs, not a fresh completion-time snapshot.
+            JsonObject input = new JsonObject();
+            input.addProperty("datacenterIndex", vm.datacenterId);
+            input.addProperty("vmId", vm.vmId);
+            input.addProperty("mips", vm.mips);
+            input.addProperty("queuedTaskCount", vm.queuedTaskCount);
+            input.addProperty("waitingTaskCount", vm.waitingTaskCount);
+            input.addProperty("totalTaskCount", vm.totalTaskCount);
+            input.addProperty("estimatedAvailableTimeMs", vm.estimatedAvailableTimeMs);
+            input.addProperty("estimatedWaitTimeMs", vm.estimatedWaitTimeMs);
+            input.addProperty("estimatedUploadDelayMs", vm.estimatedUploadDelayMs);
+            input.addProperty("estimatedProcessingTimeMs", vm.estimatedProcessingTimeMs);
+            input.addProperty("estimatedDownloadDelayMs", vm.estimatedDownloadDelayMs);
+            input.addProperty("costPerSec", vm.costPerSec);
+            input.addProperty("costPerBw", vm.costPerBw);
+            input.addProperty("costPerMem", vm.costPerMem);
+            input.addProperty("costPerStorage", vm.costPerStorage);
+            entry.add("policyInputVm", input);
+        }
+
+        JsonObject predicted = new JsonObject();
+        predicted.addProperty("taskReadyAtDcMs", estimate.taskReadyAtDcMs);
+        predicted.addProperty("vmStartMs", estimate.vmStartMs);
+        predicted.addProperty("vmFinishMs", estimate.vmFinishMs);
+        predicted.addProperty("dcWaitMs", estimate.dcWaitMs);
+        predicted.addProperty("uploadDelayMs", estimate.uploadDelayMs);
+        predicted.addProperty("processingTimeMs", estimate.processingTimeMs);
+        predicted.addProperty("downloadDelayMs", estimate.downloadDelayMs);
+        predicted.addProperty("responseDoneMs", estimate.responseDoneMs);
+        predicted.addProperty("latencyMs", estimate.latencyMs);
+        predicted.addProperty("bandwidthCost", costs[0]);
+        predicted.addProperty("computeCost", costs[1]);
+        predicted.addProperty("cost", estimate.cost);
+        SimSettings ss = SimSettings.getInstance();
+        predicted.addProperty("normalizedLatency", rewardLatencyComponent(estimate.latencyMs, ss));
+        predicted.addProperty("normalizedCost", rewardCostComponent(estimate.cost, ss));
+        predicted.addProperty("latencyTerm", estimate.latencyTerm);
+        predicted.addProperty("costTerm", estimate.costTerm);
+        predicted.addProperty("budgetPenalty", estimate.reward + (estimate.latencyTerm + estimate.costTerm));
+        predicted.addProperty("reward", estimate.reward);
+        entry.add("estimate", predicted);
+        entry.add("normalization", rewardNormalizationForLog());
+        estimate.comparisonLog = entry;
+        comparisonLogWriter.println("[TASK_ESTIMATE] " + entry);
+        comparisonLogWriter.flush();
+    }
+
+    private JsonObject rewardNormalizationForLog() {
+        SimSettings ss = SimSettings.getInstance();
+        JsonObject normalization = new JsonObject();
+        normalization.addProperty("mode", runtimeRewardBounds != null ? runtimeRewardBounds.normalization : "minmax");
+        normalization.addProperty("latencyMinMs", runtimeRewardBounds != null
+                ? runtimeRewardBounds.latencyMinMs : ss.getRlLatencyMinMs());
+        normalization.addProperty("latencyMaxMs", runtimeRewardBounds != null
+                ? runtimeRewardBounds.latencyMaxMs : ss.getRlLatencyMaxMs());
+        normalization.addProperty("costMin", runtimeRewardBounds != null
+                ? runtimeRewardBounds.costMin : ss.getRlCostMin());
+        normalization.addProperty("costMax", runtimeRewardBounds != null
+                ? runtimeRewardBounds.costMax : ss.getRlCostMax());
+        if (runtimeRewardBounds != null && "zscore".equals(runtimeRewardBounds.normalization)) {
+            normalization.addProperty("latencyMeanMs", runtimeRewardBounds.latencyMeanMs);
+            normalization.addProperty("latencyStdMs", runtimeRewardBounds.latencyStdMs);
+            normalization.addProperty("costMean", runtimeRewardBounds.costMean);
+            normalization.addProperty("costStd", runtimeRewardBounds.costStd);
+        }
+        normalization.addProperty("lHat", ss.getRlLHat());
+        normalization.addProperty("cHat", ss.getRlCHat());
+        normalization.addProperty("clipNormalizedReward", ss.getRlClipNormalizedReward());
+        normalization.addProperty("alphaL", ss.getRlAlphaL());
+        normalization.addProperty("alphaC", ss.getRlAlphaC());
+        if (runtimeRewardBounds != null && usesRewardReference(runtimeRewardBounds.normalization)) {
+            normalization.addProperty("latencyReferenceMs", runtimeRewardBounds.latencyMaxMs);
+            normalization.addProperty("costReference", runtimeRewardBounds.costMax);
+        }
+        return normalization;
+    }
+
+    private void logTaskActual(Task cloudlet, TaskRecord task, DagRecord dag, EstimatedReward estimate,
+            RemoteRLPolicy.DecisionTrace trace, double vmQueueArrivalTimeMs, double latencyMs, double cost,
+            double bandwidthCost, double computeCost, String costSource,
+            double latencyTerm, double costTerm, double budgetPenalty, double reward) {
+        if (comparisonLogWriter == null) {
+            return;
+        }
+        JsonObject entry = taskComparisonContext(cloudlet, task, dag);
+        if (trace != null) {
+            entry.addProperty("decisionSource", trace.decisionSource);
+        }
+        entry.addProperty("estimatedFeedbackCommitted", estimate != null && estimate.feedbackRecorded);
+        entry.addProperty("vmQueueArrivalMeasured", cloudlet.getVmQueueArrivalTimeMs() >= 0.0);
+        entry.addProperty("costSource", costSource);
+        entry.add("normalization", rewardNormalizationForLog());
+
+        JsonObject actual = new JsonObject();
+        actual.addProperty("taskReadyAtDcMs", vmQueueArrivalTimeMs);
+        actual.addProperty("vmStartMs", task.getStartTimeMs());
+        actual.addProperty("vmFinishMs", cloudlet.getFinishTime() * 1000.0);
+        actual.addProperty("dcWaitMs", task.getQueueDelayMs());
+        actual.addProperty("uploadDelayMs", task.getUploadDelayMs());
+        actual.addProperty("processingTimeMs", task.getActualExecutionTimeMs());
+        actual.addProperty("downloadDelayMs", task.getDownloadDelayMs());
+        actual.addProperty("responseDoneMs", task.getFinishTimeMs());
+        actual.addProperty("latencyMs", latencyMs);
+        actual.addProperty("bandwidthCost", bandwidthCost);
+        actual.addProperty("computeCost", computeCost);
+        actual.addProperty("cost", cost);
+        SimSettings ss = SimSettings.getInstance();
+        actual.addProperty("normalizedLatency", rewardLatencyComponent(latencyMs, ss));
+        actual.addProperty("normalizedCost", rewardCostComponent(cost, ss));
+        actual.addProperty("latencyTerm", latencyTerm);
+        actual.addProperty("costTerm", costTerm);
+        actual.addProperty("budgetPenalty", budgetPenalty);
+        actual.addProperty("reward", reward);
+        entry.add("actual", actual);
+        if (estimate != null && estimate.comparisonLog != null) {
+            JsonObject predicted = estimate.comparisonLog.getAsJsonObject("estimate");
+            entry.add("estimate", predicted);
+            JsonObject errors = new JsonObject();
+            for (String field : new String[] { "taskReadyAtDcMs", "vmStartMs", "vmFinishMs", "dcWaitMs",
+                    "uploadDelayMs", "processingTimeMs", "downloadDelayMs", "responseDoneMs", "latencyMs",
+                    "bandwidthCost", "computeCost", "cost", "normalizedLatency", "normalizedCost",
+                    "latencyTerm", "costTerm", "budgetPenalty", "reward" }) {
+                errors.addProperty(field, actual.get(field).getAsDouble() - predicted.get(field).getAsDouble());
+            }
+            entry.add("actualMinusEstimate", errors);
+        }
+        comparisonLogWriter.println("[TASK_ACTUAL] " + entry);
+        comparisonLogWriter.flush();
+    }
+
     private double normalizeRewardComponent(double value, double minValue, double maxValue, double fallbackScale, boolean clip) {
         double normalized;
         if (maxValue > minValue) {
@@ -1068,13 +1334,28 @@ public class DagRuntimeManager extends SimEntity {
         return (value - mean) / Math.max(1e-9, std);
     }
 
+    private double softSaturationRewardComponent(double value, double reference) {
+        double nonnegativeValue = Math.max(0.0, value);
+        double positiveReference = Math.max(1e-9, reference);
+        return 1.0 - positiveReference / (nonnegativeValue + positiveReference);
+    }
+
     private double rewardLatencyComponent(double latencyMs, SimSettings ss) {
         if (runtimeRewardBounds != null) {
+            if ("linear".equals(runtimeRewardBounds.normalization)) {
+                return latencyMs / runtimeRewardBounds.latencyMaxMs;
+            }
             if ("zscore".equals(runtimeRewardBounds.normalization)) {
                 return zScoreRewardComponent(
                         latencyMs,
                         runtimeRewardBounds.latencyMeanMs,
                         runtimeRewardBounds.latencyStdMs);
+            }
+
+            if ("soft_saturation".equals(runtimeRewardBounds.normalization)) {
+                return softSaturationRewardComponent(
+                        latencyMs,
+                        runtimeRewardBounds.latencyMaxMs);
             }
 
             return normalizeRewardComponent(
@@ -1095,11 +1376,20 @@ public class DagRuntimeManager extends SimEntity {
 
     private double rewardCostComponent(double cost, SimSettings ss) {
         if (runtimeRewardBounds != null) {
+            if ("linear".equals(runtimeRewardBounds.normalization)) {
+                return cost / runtimeRewardBounds.costMax;
+            }
             if ("zscore".equals(runtimeRewardBounds.normalization)) {
                 return zScoreRewardComponent(
                         cost,
                         runtimeRewardBounds.costMean,
                         runtimeRewardBounds.costStd);
+            }
+
+            if ("soft_saturation".equals(runtimeRewardBounds.normalization)) {
+                return softSaturationRewardComponent(
+                        cost,
+                        runtimeRewardBounds.costMax);
             }
 
             return normalizeRewardComponent(
@@ -1118,6 +1408,33 @@ public class DagRuntimeManager extends SimEntity {
                 ss.getRlClipNormalizedReward());
     }
 
+    public double evaluateEstimatedReward(double latencyMs, double cost, double costSoFar) {
+        SimSettings ss = SimSettings.getInstance();
+        double reward = -1.0 * (
+                ss.getRlAlphaL() * rewardLatencyComponent(latencyMs, ss)
+                + ss.getRlAlphaC() * rewardCostComponent(cost, ss));
+        if (costSoFar + cost > ss.getRlBudgetCost()) {
+            reward += ss.getRlBudgetPenalty();
+        }
+        return reward;
+    }
+
+    private double getAverageEdgeVmMips() {
+        double totalMips = 0.0;
+        int vmCount = 0;
+
+        for (Datacenter dc : SimManager.getInstance().getEdgeServerManager().getDatacenterList()) {
+            for (Host host : dc.getHostList()) {
+                for (Vm vm : host.getVmList()) {
+                    totalMips += vm.getMips();
+                    vmCount++;
+                }
+            }
+        }
+
+        return vmCount > 0 ? totalMips / vmCount : Double.NaN;
+    }
+
     private void logTaskCompletion(TaskRecord task, DagRecord dag) {
         // Compute same derived fields as scheduling time for logging
         SimSettings ss = SimSettings.getInstance();
@@ -1126,7 +1443,8 @@ public class DagRuntimeManager extends SimEntity {
             lengthMi = 1;
         }
         double projCloud = lengthMi / (double) ss.getMipsForCloudVM();
-        double projEdge = lengthMi / (double) ss.getMipsForMobileVM();
+        double edgeVmMips = getAverageEdgeVmMips();
+        double projEdge = lengthMi / edgeVmMips;
 
         long inputBytes;
         if (task.getGpuMemoryMb() > 0) {
@@ -1245,6 +1563,8 @@ public class DagRuntimeManager extends SimEntity {
             return;
         }
 
+        QueueSnapshot queues = queueSnapshots.remove(taskKey(dag.getDagId(), task.getTaskId()));
+        String localSource = decisionSources.remove(taskKey(dag.getDagId(), task.getTaskId()));
         SimSettings ss = SimSettings.getInstance();
         double estimatedLatency = estimate != null ? estimate.latencyMs : -1.0;
         double estimatedCost = estimate != null ? estimate.cost : -1.0;
@@ -1268,14 +1588,30 @@ public class DagRuntimeManager extends SimEntity {
                 String.format("%.2f", actualLatency),
                 String.format("%.2f", task.getQueueDelayMs()),
                 String.format("%.2f", task.getNetworkDelayMs()),
-                String.valueOf(trace != null ? trace.edgeTotalWaitingTaskCount : -1),
-                String.format("%.6f", trace != null ? trace.edgeAvgWaitingTasksPerVm : -1.0),
-                String.valueOf(trace != null ? trace.edgeMaxWaitingTasksPerVm : -1),
-                String.valueOf(trace != null ? trace.cloudTotalWaitingTaskCount : -1),
-                String.format("%.6f", trace != null ? trace.cloudAvgWaitingTasksPerVm : -1.0),
-                String.valueOf(trace != null ? trace.cloudMaxWaitingTasksPerVm : -1),
-                String.valueOf(trace != null ? trace.selectedVmWaitingTaskCount : -1),
-                String.valueOf(trace != null ? trace.selectedVmTotalTaskCount : -1),
+                String.valueOf(queues != null ? queues.edge.totalWaiting : -1),
+                String.format("%.6f", queues != null ? queues.edge.averageWaitingPerVm() : -1.0),
+                String.valueOf(queues != null ? queues.edge.maxWaiting : -1),
+                String.valueOf(queues != null ? queues.cloud.totalWaiting : -1),
+                String.format("%.6f", queues != null ? queues.cloud.averageWaitingPerVm() : -1.0),
+                String.valueOf(queues != null ? queues.cloud.maxWaiting : -1),
+                String.valueOf(queues != null ? queues.waitingTasks(task.getAssignedVmId()) : -1),
+                String.valueOf(queues != null ? queues.totalTasks(task.getAssignedVmId()) : -1),
+                trace != null ? trace.decisionSource : (localSource != null ? localSource : "unknown"),
+                String.format("%.2f", trace != null ? trace.predictedBestEdgeLatencyMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestCloudLatencyMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedLatencyInversionGapMs : Double.NaN),
+                String.valueOf(trace != null && trace.predictedLatencyInversion),
+                String.valueOf(trace != null && trace.selectedTierIsPredictedLatencyOptimal),
+                String.format("%.2f", trace != null ? trace.predictedSelectedTierLatencyMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedSelectedTierRegretMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestEdgeWaitMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestCloudWaitMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestEdgeProcessingMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestCloudProcessingMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestEdgeNetworkMs : Double.NaN),
+                String.format("%.2f", trace != null ? trace.predictedBestCloudNetworkMs : Double.NaN),
+                String.format("%.12f", trace != null ? trace.predictedBestEdgeReward : Double.NaN),
+                String.format("%.12f", trace != null ? trace.predictedBestCloudReward : Double.NaN),
                 String.format("%.2f", estimatedLatency),
                 String.format("%.12f", estimatedCost),
                 String.format("%.12f", estimatedReward),

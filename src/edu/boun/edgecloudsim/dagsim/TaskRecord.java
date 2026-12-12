@@ -26,6 +26,7 @@ public class TaskRecord {
     private TaskState state;
     private double readyTimeMs;
     private double scheduledTimeMs;
+    private long schedulingOrder;
     private double startTimeMs;
     private double finishTimeMs;
 
@@ -159,6 +160,14 @@ public class TaskRecord {
 
     public void setScheduledTimeMs(double scheduledTimeMs) {
         this.scheduledTimeMs = scheduledTimeMs;
+    }
+
+    public long getSchedulingOrder() {
+        return schedulingOrder;
+    }
+
+    public void setSchedulingOrder(long schedulingOrder) {
+        this.schedulingOrder = schedulingOrder;
     }
 
     public double getStartTimeMs() {

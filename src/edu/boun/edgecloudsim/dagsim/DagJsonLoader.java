@@ -72,8 +72,7 @@ public class DagJsonLoader {
             }
         }
 
-        // Sort by submission time
-        dags.sort(Comparator.comparingDouble(DagRecord::getSubmissionTimeEpochSec));
+        orderDags(dags);
 
         // Compute relative submission times using Poisson process
         if (!dags.isEmpty()) {
@@ -161,7 +160,7 @@ public class DagJsonLoader {
             System.out.println("Loaded " + dags.size() + " DAGs from JSON Lines file: " + path);
         }
 
-        dags.sort(Comparator.comparingDouble(DagRecord::getSubmissionTimeEpochSec));
+        orderDags(dags);
         if (!dags.isEmpty()) {
             double warmUpOffsetMs = SimSettings.getInstance().getWarmUpPeriod() * 1000.0;
             double interArrivalMeanSec = SimSettings.getInstance().getDagInterarrivalRate();
@@ -179,6 +178,16 @@ public class DagJsonLoader {
         System.out.println("Loaded " + dags.size() + " DAGs from " + path + " with Poisson arrival (mean="
                 + SimSettings.getInstance().getDagInterarrivalRate() + "s)");
         return dags;
+    }
+
+    private static void orderDags(List<DagRecord> dags) {
+        dags.sort(Comparator.comparingDouble(DagRecord::getSubmissionTimeEpochSec));
+
+        SimSettings settings = SimSettings.getInstance();
+        if (settings.hasDagOrderSeed()) {
+            Collections.shuffle(dags, new Random(settings.getDagOrderSeed()));
+            System.out.println("Shuffled DAG order with seed " + settings.getDagOrderSeed());
+        }
     }
 
     /**

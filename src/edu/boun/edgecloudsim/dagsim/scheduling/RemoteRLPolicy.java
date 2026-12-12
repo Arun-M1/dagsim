@@ -38,14 +38,22 @@ public class RemoteRLPolicy implements SchedulingPolicy {
     public static class DecisionTrace {
         public JsonObject state;
         public JsonObject action;
-        public int edgeTotalWaitingTaskCount = -1;
-        public double edgeAvgWaitingTasksPerVm = -1.0;
-        public int edgeMaxWaitingTasksPerVm = -1;
-        public int cloudTotalWaitingTaskCount = -1;
-        public double cloudAvgWaitingTasksPerVm = -1.0;
-        public int cloudMaxWaitingTasksPerVm = -1;
-        public int selectedVmWaitingTaskCount = -1;
-        public int selectedVmTotalTaskCount = -1;
+        public String decisionSource = "unknown";
+        public double predictedBestEdgeLatencyMs = Double.NaN;
+        public double predictedBestCloudLatencyMs = Double.NaN;
+        public double predictedLatencyInversionGapMs = Double.NaN;
+        public boolean predictedLatencyInversion;
+        public boolean selectedTierIsPredictedLatencyOptimal;
+        public double predictedSelectedTierLatencyMs = Double.NaN;
+        public double predictedSelectedTierRegretMs = Double.NaN;
+        public double predictedBestEdgeWaitMs = Double.NaN;
+        public double predictedBestCloudWaitMs = Double.NaN;
+        public double predictedBestEdgeProcessingMs = Double.NaN;
+        public double predictedBestCloudProcessingMs = Double.NaN;
+        public double predictedBestEdgeNetworkMs = Double.NaN;
+        public double predictedBestCloudNetworkMs = Double.NaN;
+        public double predictedBestEdgeReward = Double.NaN;
+        public double predictedBestCloudReward = Double.NaN;
     }
 
     public RemoteRLPolicy(String serviceUrl) {
@@ -69,15 +77,21 @@ public class RemoteRLPolicy implements SchedulingPolicy {
             payload.addProperty("trainingMode", SimSettings.getInstance().getRlTrainingMode());
             payload.add("actionMask", buildActionMask(state));
 
-            String responseJson = postRequest(actUrl, gson.toJson(payload), timeoutMs);
+            // A PPO update can delay an action; waiting must not change the placement policy.
+            String responseJson = postRequest(actUrl, gson.toJson(payload), timeoutMs, 0);
             JsonObject decisionObj = gson.fromJson(responseJson, JsonObject.class);
-            // String tierName = decisionObj.get("tier").getAsString().toUpperCase();
-            // int tier = "CLOUD".equals(tierName) ? PlacementDecision.TIER_CLOUD : PlacementDecision.TIER_EDGE;
-            // int datacenterId = decisionObj.get("datacenterId").getAsInt();
-            // int vmId = decisionObj.get("vmId").getAsInt();
             String tierName = decisionObj.get("tier").getAsString().toUpperCase();
+            if (!"EDGE".equals(tierName) && !"CLOUD".equals(tierName)) {
+                throw new IllegalArgumentException("Agent returned an invalid tier: " + tierName);
+            }
             int tier = "CLOUD".equals(tierName) ? PlacementDecision.TIER_CLOUD : PlacementDecision.TIER_EDGE;
             int datacenterId = decisionObj.get("datacenterId").getAsInt();
+            if (state.vms == null || state.vms[tier] == null || datacenterId < 0
+                    || datacenterId >= state.vms[tier].length
+                    || firstVm(state.vms[tier][datacenterId]) == null) {
+                throw new IllegalArgumentException("Agent selected an unavailable data center: "
+                        + tierName + " " + datacenterId);
+            }
 
             int vmId;
             if (decisionObj.has("vmId") && !decisionObj.get("vmId").isJsonNull()) {
@@ -97,50 +111,30 @@ public class RemoteRLPolicy implements SchedulingPolicy {
                 if (decisionObj.has("actionIndex")) {
                     actionObj.add("actionIndex", decisionObj.get("actionIndex"));
                 }
+                String decisionSource = decisionObj.has("decisionSource")
+                        ? decisionObj.get("decisionSource").getAsString()
+                        : "unknown";
+                actionObj.addProperty("decisionSource", decisionSource);
                 DecisionTrace trace = new DecisionTrace();
                 trace.state = stateJson;
                 trace.action = actionObj;
-                populateTierQueueMetrics(trace, state);
-                populateSelectedVmQueueMetrics(trace, state, tier, datacenterId, vmId);
+                trace.decisionSource = decisionSource;
+                if (drm != null) {
+                    drm.recordDecisionSource(task.dagId, task.taskId, decisionSource);
+                }
+                populateLatencyInversionMetrics(trace, state, tier);
+                populateRewardComparisonMetrics(trace, task, state, costSoFar);
                 TRACE_BY_TASK.put(key(task.dagId, task.taskId), trace);
             }
 
             return new PlacementDecision(tier, datacenterId, vmId);
 
         } catch (Exception e) {
-            System.err.println("RemoteRLPolicy failed: " + e.getMessage());
-            PlacementDecision fallback = new EdgeFirstFeasiblePolicy().decide(task, state);
-
-            // Store a fallback trace so onTaskCloudletFinished can still call postObservation.
-            // Without this the observation is silently skipped and Python blocks forever.
-            if (task.dagId != null && task.taskId != null) {
-                double budget = SimSettings.getInstance().getRlBudgetCost();
-                DagRuntimeManager drm = DagRuntimeManager.getInstance();
-                double costSoFar = (drm != null) ? drm.getDagCostSoFar(task.dagId) : 0.0;
-                int activeDagCount = (drm != null) ? drm.getActiveDagsCount() : 0;
-                JsonObject stateJson = buildStateJson(task, state, costSoFar, budget, activeDagCount);
-
-                String tierName = (fallback.destTier == PlacementDecision.TIER_CLOUD) ? "CLOUD" : "EDGE";
-                JsonObject actionObj = new JsonObject();
-                actionObj.addProperty("tier", tierName);
-                actionObj.addProperty("datacenterId", fallback.destDatacenterId);
-                actionObj.addProperty("vmId", fallback.destVmId);
-                actionObj.addProperty("actionIndex", -1); // marker: fallback decision
-
-                DecisionTrace trace = new DecisionTrace();
-                trace.state = stateJson;
-                trace.action = actionObj;
-                populateTierQueueMetrics(trace, state);
-                populateSelectedVmQueueMetrics(
-                        trace,
-                        state,
-                        fallback.destTier,
-                        fallback.destDatacenterId,
-                        fallback.destVmId);
-                TRACE_BY_TASK.put(key(task.dagId, task.taskId), trace);
-            }
-
-            return fallback;
+            // Continuing would mix a heuristic placement with the PPO action/reward stream.
+            throw new IllegalStateException("RemoteRLPolicy failed for DAG " + task.dagId
+                    + ", task " + task.taskId
+                    + ". Stopping simulation after an agent/service error; heuristic fallback is disabled: "
+                    + e.getMessage(), e);
         }
     }
 
@@ -278,7 +272,8 @@ public class RemoteRLPolicy implements SchedulingPolicy {
             String observeUrl = resolveEndpoint(serviceUrl, "/observe");
             postRequest(observeUrl, STATIC_GSON.toJson(payload), timeoutMs);
         } catch (Exception e) {
-            System.err.println("RemoteRLPolicy observe failed: " + e.getMessage());
+            throw new IllegalStateException("RemoteRLPolicy observe failed. Stopping simulation"
+                    + " to avoid an unacknowledged RL transition: " + e.getMessage(), e);
         }
     }
 
@@ -295,7 +290,7 @@ public class RemoteRLPolicy implements SchedulingPolicy {
         taskObj.addProperty("taskId", task.taskId != null ? task.taskId : "NA");
         taskObj.addProperty("taskType", task.taskType != null ? task.taskType : "NA");
         taskObj.addProperty("mi", task.lengthMI);
-        taskObj.addProperty("dataSizeBytes", Math.max(1.0, task.cpuMemoryMb * 1024.0 * 1024.0));
+        taskObj.addProperty("dataSizeBytes", Math.max(0L, task.inputBytes));
         root.add("task", taskObj);
 
         JsonObject clusterObj = new JsonObject();
@@ -327,10 +322,11 @@ public class RemoteRLPolicy implements SchedulingPolicy {
                         vmObj.addProperty("dcId", vm.datacenterId);
                         vmObj.addProperty("vmId", vm.vmId);
                         vmObj.addProperty("availableMips", vm.mips);
-                        double util = vm.queuedTaskCount <= 0 ? 0.0
-                                : Math.min(1.0, vm.queuedTaskCount / (double) (vm.queuedTaskCount + 1));
+                        double util = vm.queuedTaskCount > 0 ? 1.0 : 0.0;
                         vmObj.addProperty("utilization", util);
-                        vmObj.addProperty("queueLen", vm.queuedTaskCount);
+                        vmObj.addProperty("queueLen", vm.waitingTaskCount);
+                        vmObj.addProperty("runningTaskCount", vm.queuedTaskCount);
+                        vmObj.addProperty("waitingTaskCount", vm.waitingTaskCount);
                         vmObj.addProperty("estimatedAvailableTimeMs", vm.estimatedAvailableTimeMs);
                         vmObj.addProperty("estimatedWaitTimeMs", vm.estimatedWaitTimeMs);
                         vmObj.addProperty("estimatedUploadDelayMs", vm.estimatedUploadDelayMs);
@@ -338,7 +334,7 @@ public class RemoteRLPolicy implements SchedulingPolicy {
                         vmObj.addProperty("estimatedProcessingTimeMs", vm.estimatedProcessingTimeMs);
                         vmObj.addProperty("costPerBw", vm.costPerBw);
                         vmObj.addProperty("costPerSec", vm.costPerSec);
-                        totalQueue += vm.queuedTaskCount;
+                        totalQueue += vm.waitingTaskCount;
 
                         if (tier == PlacementDecision.TIER_EDGE) {
                             edgeVms.add(vmObj);
@@ -373,12 +369,15 @@ public class RemoteRLPolicy implements SchedulingPolicy {
         cloudAgg.addProperty("queueLen", sumQueue(cloudVms));
         clusterObj.add("cloud", cloudAgg);
         root.add("cluster", clusterObj);
+        root.add("candidateDcs", buildCandidateEstimates(task, state));
 
         JsonObject budgetObj = new JsonObject();
         double remaining = budget - costSoFar;
         budgetObj.addProperty("costSoFar", costSoFar);
         budgetObj.addProperty("remainingBudget", remaining);
         budgetObj.addProperty("budgetFractionUsed", budget > 0 ? costSoFar / budget : 0.0);
+        budgetObj.addProperty("latencyReferenceMs", SimSettings.getInstance().getRlLatencyReferenceMs());
+        budgetObj.addProperty("costReference", SimSettings.getInstance().getRlCostReference());
         root.add("budget", budgetObj);
 
         JsonObject queueObj = new JsonObject();
@@ -391,6 +390,67 @@ public class RemoteRLPolicy implements SchedulingPolicy {
         root.add("time", timeObj);
 
         return root;
+    }
+
+    private static JsonArray buildCandidateEstimates(TaskContext task, ClusterState state) {
+        JsonArray candidates = new JsonArray();
+        if (state.vms == null) {
+            return candidates;
+        }
+        for (int tier = 0; tier < state.vms.length; tier++) {
+            if (state.vms[tier] == null) {
+                continue;
+            }
+            for (int dc = 0; dc < state.vms[tier].length; dc++) {
+                ClusterState.VMInfo[] dcVms = state.vms[tier][dc];
+                if (dcVms == null || dcVms.length == 0) {
+                    continue;
+                }
+                ClusterState.VMInfo selectedVm = null;
+                int vmCount = 0;
+                int availableVmCount = 0;
+                double totalReservedWorkloadMs = 0.0;
+                for (ClusterState.VMInfo vm : dcVms) {
+                    if (vm == null) {
+                        continue;
+                    }
+                    vmCount++;
+                    double reservedWaitMs = Math.max(0.0, vm.estimatedAvailableTimeMs - state.currentTimeMs);
+                    if (reservedWaitMs == 0.0) {
+                        availableVmCount++;
+                    }
+                    totalReservedWorkloadMs += reservedWaitMs;
+                    if (selectedVm == null
+                            || vm.estimatedAvailableTimeMs < selectedVm.estimatedAvailableTimeMs
+                            || (vm.estimatedAvailableTimeMs == selectedVm.estimatedAvailableTimeMs
+                                    && vm.vmId < selectedVm.vmId)) {
+                        selectedVm = vm;
+                    }
+                }
+                if (selectedVm != null) {
+                    double uploadMs = Math.max(0.0, selectedVm.estimatedUploadDelayMs);
+                    double downloadMs = Math.max(0.0, selectedVm.estimatedDownloadDelayMs);
+                    double processingMs = Math.max(0.0, selectedVm.estimatedProcessingTimeMs);
+                    double readyAtDcMs = state.currentTimeMs + uploadMs;
+                    double startMs = Math.max(readyAtDcMs, selectedVm.estimatedAvailableTimeMs);
+                    double responseDoneMs = startMs + processingMs + downloadMs;
+
+                    JsonObject candidate = new JsonObject();
+                    candidate.addProperty("tier", tier);
+                    candidate.addProperty("dcId", dc);
+                    candidate.addProperty("vmId", selectedVm.vmId);
+                    candidate.addProperty("availableVmFraction", (double) availableVmCount / vmCount);
+                    candidate.addProperty("avgReservedWaitMs", totalReservedWorkloadMs / vmCount);
+                    candidate.addProperty("totalReservedWorkloadMs", totalReservedWorkloadMs);
+                    candidate.addProperty("estimatedProcessingTimeMs", processingMs);
+                    candidate.addProperty("estimatedNetworkTimeMs", uploadMs + downloadMs);
+                    candidate.addProperty("estimatedLatencyMs", Math.max(0.0, responseDoneMs - state.currentTimeMs));
+                    candidate.addProperty("estimatedCost", estimateCandidateCost(task, selectedVm, processingMs));
+                    candidates.add(candidate);
+                }
+            }
+        }
+        return candidates;
     }
 
     private static JsonArray buildActionMask(ClusterState state) {
@@ -476,14 +536,19 @@ public class RemoteRLPolicy implements SchedulingPolicy {
     }
 
     private static String postRequest(String urlString, String jsonInputString, int timeoutMs) throws Exception {
+        return postRequest(urlString, jsonInputString, timeoutMs, timeoutMs);
+    }
+
+    private static String postRequest(String urlString, String jsonInputString,
+            int connectTimeoutMs, int readTimeoutMs) throws Exception {
         URL url = new URL(urlString);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Content-Type", "application/json; utf-8");
         conn.setRequestProperty("Accept", "application/json");
         conn.setDoOutput(true);
-        conn.setConnectTimeout(timeoutMs);
-        conn.setReadTimeout(timeoutMs);
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
 
         try (OutputStream os = conn.getOutputStream()) {
             byte[] input = jsonInputString.getBytes(StandardCharsets.UTF_8);
@@ -539,36 +604,63 @@ public class RemoteRLPolicy implements SchedulingPolicy {
         return best != null ? best.vmId : dcVms[0].vmId;
     }
 
-    private static class TierQueueStats {
-        private int vmCount;
-        private int totalWaiting;
-        private int maxWaiting;
+    private static class TierLatencyEstimate {
+        private double latencyMs = Double.POSITIVE_INFINITY;
+        private double waitMs = Double.NaN;
+        private double processingMs = Double.NaN;
+        private double networkMs = Double.NaN;
 
-        private double averageWaitingPerVm() {
-            return vmCount > 0 ? totalWaiting / (double) vmCount : 0.0;
+        private boolean isAvailable() {
+            return Double.isFinite(latencyMs);
         }
     }
 
-    private static void populateTierQueueMetrics(DecisionTrace trace, ClusterState state) {
+    private static class TierRewardEstimate {
+        private double reward = Double.NEGATIVE_INFINITY;
+
+        private boolean isAvailable() {
+            return Double.isFinite(reward);
+        }
+    }
+
+    private static void populateLatencyInversionMetrics(
+            DecisionTrace trace,
+            ClusterState state,
+            int selectedTier) {
         if (trace == null || state == null || state.vms == null) {
             return;
         }
 
-        TierQueueStats edge = getTierQueueStats(state, PlacementDecision.TIER_EDGE);
-        trace.edgeTotalWaitingTaskCount = edge.totalWaiting;
-        trace.edgeAvgWaitingTasksPerVm = edge.averageWaitingPerVm();
-        trace.edgeMaxWaitingTasksPerVm = edge.maxWaiting;
+        TierLatencyEstimate edge = getBestTierLatencyEstimate(state, PlacementDecision.TIER_EDGE);
+        TierLatencyEstimate cloud = getBestTierLatencyEstimate(state, PlacementDecision.TIER_CLOUD);
+        if (!edge.isAvailable() || !cloud.isAvailable()) {
+            return;
+        }
 
-        TierQueueStats cloud = getTierQueueStats(state, PlacementDecision.TIER_CLOUD);
-        trace.cloudTotalWaitingTaskCount = cloud.totalWaiting;
-        trace.cloudAvgWaitingTasksPerVm = cloud.averageWaitingPerVm();
-        trace.cloudMaxWaitingTasksPerVm = cloud.maxWaiting;
+        trace.predictedBestEdgeLatencyMs = edge.latencyMs;
+        trace.predictedBestCloudLatencyMs = cloud.latencyMs;
+        trace.predictedLatencyInversionGapMs = edge.latencyMs - cloud.latencyMs;
+        trace.predictedLatencyInversion = trace.predictedLatencyInversionGapMs > 0.0;
+        trace.predictedBestEdgeWaitMs = edge.waitMs;
+        trace.predictedBestCloudWaitMs = cloud.waitMs;
+        trace.predictedBestEdgeProcessingMs = edge.processingMs;
+        trace.predictedBestCloudProcessingMs = cloud.processingMs;
+        trace.predictedBestEdgeNetworkMs = edge.networkMs;
+        trace.predictedBestCloudNetworkMs = cloud.networkMs;
+
+        TierLatencyEstimate selected = selectedTier == PlacementDecision.TIER_CLOUD ? cloud : edge;
+        TierLatencyEstimate alternative = selectedTier == PlacementDecision.TIER_CLOUD ? edge : cloud;
+        trace.predictedSelectedTierLatencyMs = selected.latencyMs;
+        trace.selectedTierIsPredictedLatencyOptimal = selected.latencyMs <= alternative.latencyMs;
+        trace.predictedSelectedTierRegretMs = Math.max(
+                0.0,
+                selected.latencyMs - Math.min(edge.latencyMs, cloud.latencyMs));
     }
 
-    private static TierQueueStats getTierQueueStats(ClusterState state, int tier) {
-        TierQueueStats stats = new TierQueueStats();
+    private static TierLatencyEstimate getBestTierLatencyEstimate(ClusterState state, int tier) {
+        TierLatencyEstimate best = new TierLatencyEstimate();
         if (tier < 0 || tier >= state.vms.length || state.vms[tier] == null) {
-            return stats;
+            return best;
         }
 
         for (ClusterState.VMInfo[] dcVms : state.vms[tier]) {
@@ -579,41 +671,100 @@ public class RemoteRLPolicy implements SchedulingPolicy {
                 if (vm == null) {
                     continue;
                 }
-                stats.vmCount++;
-                stats.totalWaiting += vm.waitingTaskCount;
-                stats.maxWaiting = Math.max(stats.maxWaiting, vm.waitingTaskCount);
+
+                double uploadMs = Math.max(0.0, vm.estimatedUploadDelayMs);
+                double downloadMs = Math.max(0.0, vm.estimatedDownloadDelayMs);
+                double processingMs = Math.max(0.0, vm.estimatedProcessingTimeMs);
+                double taskArrivalAtVmMs = state.currentTimeMs + uploadMs;
+                double vmStartMs = Math.max(taskArrivalAtVmMs, vm.estimatedAvailableTimeMs);
+                double waitMs = Math.max(0.0, vmStartMs - taskArrivalAtVmMs);
+                double latencyMs = uploadMs + waitMs + processingMs + downloadMs;
+
+                if (latencyMs < best.latencyMs) {
+                    best.latencyMs = latencyMs;
+                    best.waitMs = waitMs;
+                    best.processingMs = processingMs;
+                    best.networkMs = uploadMs + downloadMs;
+                }
             }
         }
-        return stats;
+        return best;
     }
 
-    private static void populateSelectedVmQueueMetrics(
+    private static void populateRewardComparisonMetrics(
             DecisionTrace trace,
+            TaskContext task,
             ClusterState state,
-            int tier,
-            int datacenterId,
-            int vmId) {
-        if (trace == null || state == null || state.vms == null) {
-            return;
-        }
-        if (tier < 0 || tier >= state.vms.length || state.vms[tier] == null) {
-            return;
-        }
-        if (datacenterId < 0 || datacenterId >= state.vms[tier].length) {
+            double costSoFar) {
+        if (trace == null || task == null || state == null || state.vms == null) {
             return;
         }
 
-        ClusterState.VMInfo[] dcVms = state.vms[tier][datacenterId];
-        if (dcVms == null) {
+        DagRuntimeManager drm = DagRuntimeManager.getInstance();
+        if (drm == null) {
             return;
         }
-        for (ClusterState.VMInfo vm : dcVms) {
-            if (vm != null && vm.vmId == vmId) {
-                trace.selectedVmWaitingTaskCount = vm.waitingTaskCount;
-                trace.selectedVmTotalTaskCount = vm.totalTaskCount;
-                return;
+
+        TierRewardEstimate edge = getBestTierRewardEstimate(
+                task, state, PlacementDecision.TIER_EDGE, costSoFar, drm);
+        TierRewardEstimate cloud = getBestTierRewardEstimate(
+                task, state, PlacementDecision.TIER_CLOUD, costSoFar, drm);
+        if (!edge.isAvailable() || !cloud.isAvailable()) {
+            return;
+        }
+
+        trace.predictedBestEdgeReward = edge.reward;
+        trace.predictedBestCloudReward = cloud.reward;
+    }
+
+    private static TierRewardEstimate getBestTierRewardEstimate(
+            TaskContext task,
+            ClusterState state,
+            int tier,
+            double costSoFar,
+            DagRuntimeManager drm) {
+        TierRewardEstimate best = new TierRewardEstimate();
+        if (tier < 0 || tier >= state.vms.length || state.vms[tier] == null) {
+            return best;
+        }
+
+        for (ClusterState.VMInfo[] dcVms : state.vms[tier]) {
+            if (dcVms == null) {
+                continue;
+            }
+            for (ClusterState.VMInfo vm : dcVms) {
+                if (vm == null) {
+                    continue;
+                }
+
+                double uploadMs = Math.max(0.0, vm.estimatedUploadDelayMs);
+                double downloadMs = Math.max(0.0, vm.estimatedDownloadDelayMs);
+                double processingMs = Math.max(0.0, vm.estimatedProcessingTimeMs);
+                double taskArrivalAtVmMs = state.currentTimeMs + uploadMs;
+                double vmStartMs = Math.max(taskArrivalAtVmMs, vm.estimatedAvailableTimeMs);
+                double waitMs = Math.max(0.0, vmStartMs - taskArrivalAtVmMs);
+                double latencyMs = uploadMs + waitMs + processingMs + downloadMs;
+                double cost = estimateCandidateCost(task, vm, processingMs);
+                double reward = drm.evaluateEstimatedReward(latencyMs, cost, costSoFar);
+                if (reward > best.reward) {
+                    best.reward = reward;
+                }
             }
         }
+        return best;
+    }
+
+    private static double estimateCandidateCost(
+            TaskContext task,
+            ClusterState.VMInfo vm,
+            double processingMs) {
+        double totalBytes = Math.max(0L, task.inputBytes) + Math.max(0L, task.outputBytes);
+        double bandwidthCost = totalBytes * Math.max(0.0, vm.costPerBw);
+        double cpuCost = (processingMs / 1000.0) * Math.max(0.0, vm.costPerSec);
+        double memoryCost = Math.max(0.0, vm.ramMb) * Math.max(0.0, vm.costPerMem);
+        double storageCost = Math.max(0L, task.outputBytes)
+                * Math.max(0.0, vm.costPerStorage) / 1024.0;
+        return bandwidthCost + cpuCost + memoryCost + storageCost;
     }
 
 }

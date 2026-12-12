@@ -17,6 +17,7 @@ import java.util.LinkedList;
 import java.util.List;
 
 import edu.boun.edgecloudsim.dagsim.scheduling.SingleTaskCloudletScheduler;
+import edu.boun.edgecloudsim.dagsim.ProcessingDatacenter;
 import org.cloudbus.cloudsim.Datacenter;
 import org.cloudbus.cloudsim.DatacenterCharacteristics;
 import org.cloudbus.cloudsim.Host;
@@ -154,7 +155,7 @@ public class DefaultEdgeServerManager extends EdgeServerManager {
 
 					// Create EdgeVM with a single-task FIFO cloudlet scheduler
 					EdgeVM vm = new EdgeVM(vmCounter, brokerId, mips, numOfCores, ram, bandwidth, storage, vmm,
-							new SingleTaskCloudletScheduler());
+							new SingleTaskCloudletScheduler(SimSettings.getInstance().useExactCompletionUpdates()));
 					vmList.get(hostCounter).add(vm);
 					vmCounter++;
 				}
@@ -246,7 +247,8 @@ public class DefaultEdgeServerManager extends EdgeServerManager {
 		Datacenter datacenter = null;
 
 		VmAllocationPolicy vm_policy = getVmAllocationPolicy(hostList, index);
-		datacenter = new Datacenter(name, characteristics, vm_policy, storageList, 0);
+		datacenter = new ProcessingDatacenter(name, characteristics, vm_policy, storageList, 0,
+				SimSettings.getInstance().getDatacenterProcessingUpdateMode());
 
 		// Register datacenter costs in SimSettings for later retrieval during cost
 		// calculation

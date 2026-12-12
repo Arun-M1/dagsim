@@ -25,8 +25,11 @@ public class ClusterState {
         public int sourceLocationId;
         public int targetLocationId;
         public int interDcHops;
+        public double ramMb;
         public double costPerBw;
         public double costPerSec;
+        public double costPerMem;
+        public double costPerStorage;
 
         public VMInfo(int vmId, int dcId, int tier, double mips) {
             this.vmId = vmId;
@@ -46,8 +49,11 @@ public class ClusterState {
             this.sourceLocationId = -1;
             this.targetLocationId = -1;
             this.interDcHops = -1;
+            this.ramMb = 0;
             this.costPerBw = 0;
             this.costPerSec = 0;
+            this.costPerMem = 0;
+            this.costPerStorage = 0;
         }
 
         public boolean canFitTask(double requiredMemoryMb, double requiredGpuMemoryMb) {

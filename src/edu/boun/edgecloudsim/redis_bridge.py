@@ -30,9 +30,9 @@ class RedisBridge:
         self.r = redis.Redis(host=host, port=port, decode_responses=True)
 
     def flush(self):
-        """Clear all Redis data — call once at flask_server.py startup."""
-        self.r.flushall()
-        print("[RedisBridge] All Redis data flushed.")
+        """Clear this bridge's queues and readiness state at server startup."""
+        self.r.delete(ACT_QUEUE, ACTION_QUEUE, OBSERVE_QUEUE, REQUEST_ID, EPISODE_READY)
+        print("[RedisBridge] Simulator queues and readiness state cleared.")
 
     def set_episode_ready(self):
         """Signal that training.py is ready for next episode.
@@ -43,7 +43,6 @@ class RedisBridge:
     def clear_episode_ready(self):
         """Clear the ready signal — called by batch script before starting Java."""
         self.r.delete(EPISODE_READY)
-
 
     # ── Flask side ─────────────────────────────────────────────────────────────
 
@@ -59,7 +58,7 @@ class RedisBridge:
         return int(request_id)
 
     def pop_action(self, timeout_seconds):
-        """Flask: block-wait for action from training.py."""
+        """Flask: block-wait for action from training.py; zero waits indefinitely."""
         result = self.r.brpop(ACTION_QUEUE, timeout=int(timeout_seconds))
         if result is None:
             raise TimeoutError(

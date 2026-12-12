@@ -84,12 +84,18 @@ public class SampleScenarioFactory implements ScenarioFactory {
 	public EdgeOrchestrator getEdgeOrchestrator() {
 		SimSettings SS = SimSettings.getInstance();
 
-		if (orchestratorPolicy.equalsIgnoreCase("EFT")) {
+		if (orchestratorPolicy.equalsIgnoreCase("GREEDY_REWARD")) {
 			return new DagAwareOrchestrator(orchestratorPolicy, simScenario,
-				new edu.boun.edgecloudsim.dagsim.scheduling.EFTPolicy());
+				new edu.boun.edgecloudsim.dagsim.scheduling.PreloadPolicy(
+					new edu.boun.edgecloudsim.dagsim.scheduling.GreedyRewardPolicy(), SS.getPreloadTasks(), SS.getPreloadSeed()));
+		} else if (orchestratorPolicy.equalsIgnoreCase("EFT")) {
+			return new DagAwareOrchestrator(orchestratorPolicy, simScenario,
+				new edu.boun.edgecloudsim.dagsim.scheduling.PreloadPolicy(
+					new edu.boun.edgecloudsim.dagsim.scheduling.EFTPolicy(), SS.getPreloadTasks(), SS.getPreloadSeed()));
 		} else if (orchestratorPolicy.equalsIgnoreCase("RANDOM")) {
 			return new DagAwareOrchestrator(orchestratorPolicy, simScenario,
-				new edu.boun.edgecloudsim.dagsim.scheduling.RandomPolicy());
+				new edu.boun.edgecloudsim.dagsim.scheduling.PreloadPolicy(
+					new edu.boun.edgecloudsim.dagsim.scheduling.RandomPolicy(), SS.getPreloadTasks(), SS.getPreloadSeed()));
 		} else if (orchestratorPolicy.equalsIgnoreCase("REMOTE_RL")) {
 			return new DagAwareOrchestrator(orchestratorPolicy, simScenario,
 				new edu.boun.edgecloudsim.dagsim.scheduling.RemoteRLPolicy(SS.getRlServiceUrl()));

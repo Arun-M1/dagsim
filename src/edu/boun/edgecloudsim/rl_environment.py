@@ -34,6 +34,7 @@ class SchedulingEnvironment(gym.Env):
         self.current_info = {}
         self.timeout_seconds = timeout_seconds
         self.reward_bounds = None
+        self.decision_source = "ppo"
         self.continue_from_current_state_on_next_reset = False
 
     def reset(self, *, seed=None, options=None):
@@ -249,7 +250,7 @@ class SchedulingEnvironment(gym.Env):
         
         best_vm = min(
             dc_vms,
-            key=lambda vm: (int(vm["queueLen"]), -float(vm["availableMips"]))
+            key=lambda vm: (int(vm["runningTaskCount"]), -float(vm["availableMips"]))
         )
         vm_id = int(best_vm["vmId"])
         task = state["task"]
@@ -268,7 +269,8 @@ class SchedulingEnvironment(gym.Env):
             "tier": tier_name,
             "datacenterId": int(dc_idx),
             "vmId": int(vm_id), 
-            "actionIndex": int(action)
+            "actionIndex": int(action),
+            "decisionSource": self.decision_source,
         }
 
         if self.reward_bounds is not None:

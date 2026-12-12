@@ -39,18 +39,13 @@ ROLE_TASK = np.array([1.0, 0.0, 0.0], dtype=np.float32)
 ROLE_DC = np.array([0.0, 1.0, 0.0], dtype=np.float32)
 ROLE_GLOBAL = np.array([0.0, 0.0, 1.0], dtype=np.float32)
 
-# Reservation waits can grow with workload size. This is only a soft reference
-# scale for log normalization, not a hard cap.
-WAIT_TIME_SCALE = 600_000.0
-# Shared across tiers so capacity changes remain comparable in every experiment.
-MIPS_NORMALIZATION_REFERENCE = 1_000_000_000.0
+DC_EDGE = 3
+DC_CLOUD = 4
+DC_ID = 5
+DC_ESTIMATED_LATENCY = 13
+DC_ESTIMATED_COST = 14
 
-DC_SHORTEST_WAIT_TIME = 7
-DC_BUSY_VM = 8
-DC_COST_PER_BW = 9
-DC_UPLOAD_DELAY = 10
-DC_DOWNLOAD_DELAY = 11
-DC_PROCESSING_TIME = 12
+TASK_MI_REFERENCE = 14_000.0
 
 GLOBAL_EDGE_UTILIZATION = 0
 GLOBAL_CLOUD_UTILIZATION = 1
@@ -60,32 +55,17 @@ GLOBAL_ACTIVE_DAGS = 4
 
 
 # Normalization helper functions
-def log_norm(value: float, max_expected: float = 5000.0) -> float:
-    """Log normalization — handles any scale without hard clipping."""
-    import math
-    return math.log1p(max(0.0, value)) / math.log1p(max_expected)
-
-
 def clip_norm(value: float, divisor: float) -> float:
     return float(np.clip(value / divisor, 0.0, 1.0))
 
 
+def reference_norm(value: float, reference: float) -> float:
+    value = max(0.0, float(value))
+    return value / (value + reference)
+
+
 def safe_hash(value: str) -> float:
     return (abs(hash(value)) % 10000) / 10000.0
-
-
-def reservation_wait_stats(dc_vms: list) -> tuple[float, float]:
-    """Return shortest VM wait and busy VM fraction for one datacenter."""
-    if not dc_vms:
-        return 0.0, 0.0
-
-    waiting_times = [
-        float(vm.get("estimatedWaitTimeMs", vm.get("reservedWaitMs", 0.0)))
-        for vm in dc_vms
-    ]
-    shortest_wait_time = min(waiting_times)
-    busy_fraction = sum(1 for waiting_time in waiting_times if waiting_time > 0.0) / len(waiting_times)
-    return shortest_wait_time, busy_fraction
 
 
 # Node features
@@ -97,7 +77,7 @@ def task_node_features(task: dict, budget: dict) -> np.ndarray:
     task_type_onehot[task_type_idx] = 1.0
 
     features = np.zeros(NUM_NODE_CONTENT_FEATURES, dtype=np.float32)
-    features[0] = clip_norm(task.get("mi", 0.0), 13_000_000.0)
+    features[0] = reference_norm(task.get("mi", 0.0), TASK_MI_REFERENCE)
     features[1] = clip_norm(task.get("dataSizeBytes", 0.0), 1_073_741_824.0)
     features[2:9] = task_type_onehot  # 7 values
     features[9] = float(np.clip(budget.get("budgetFractionUsed", 0.0), 0.0, 1.0))
@@ -105,41 +85,17 @@ def task_node_features(task: dict, budget: dict) -> np.ndarray:
     return features
 
 
-def dc_node_features(vm_list: list, dc_id: int, is_edge: bool) -> np.ndarray:
-    """15 content features for a DC node."""
-    dc_vms = [vm for vm in vm_list if int(vm["dcId"]) == dc_id]
-
-    if dc_vms:
-        total_mips = sum(float(vm["availableMips"]) for vm in dc_vms)
-        avg_util = sum(float(vm["utilization"]) for vm in dc_vms) / len(dc_vms)
-        total_queue = sum(int(vm["queueLen"]) for vm in dc_vms)
-        cost_per_sec = float(dc_vms[0].get("costPerSec", 0.0))
-        cost_per_bw = float(dc_vms[0].get("costPerBw", 0.0))
-        upload_delay_ms = min(float(vm.get("estimatedUploadDelayMs", 0.0)) for vm in dc_vms)
-        download_delay_ms = min(float(vm.get("estimatedDownloadDelayMs", 0.0)) for vm in dc_vms)
-        processing_time_ms = min(float(vm.get("estimatedProcessingTimeMs", 0.0)) for vm in dc_vms)
-    else:
-        total_mips = avg_util = total_queue = cost_per_sec = cost_per_bw = 0.0
-        upload_delay_ms = download_delay_ms = processing_time_ms = 0.0
-
-    shortest_wait_time, busy_vm_fraction = reservation_wait_stats(dc_vms)
-
+def dc_node_features(dc_id: int, is_edge: bool, candidate: dict = None,
+                     latency_reference_ms: float = 10_000.0,
+                     cost_reference: float = 0.001) -> np.ndarray:
+    """DC identity and task-specific estimates; unused content slots stay zero."""
     features = np.zeros(NUM_NODE_CONTENT_FEATURES, dtype=np.float32)
-    features[0] = float(np.clip(
-        log_norm(total_mips, MIPS_NORMALIZATION_REFERENCE), 0.0, 1.0
-    ))
-    features[1] = float(np.clip(avg_util, 0.0, 1.0))
-    features[2] = log_norm(total_queue, 5000.0)
-    features[3] = 1.0 if is_edge else 0.0
-    features[4] = 0.0 if is_edge else 1.0
-    features[5] = dc_id / 8.0  # normalized DC id
-    features[6] = clip_norm(cost_per_sec, 1e-4)
-    features[DC_SHORTEST_WAIT_TIME] = log_norm(shortest_wait_time, WAIT_TIME_SCALE)
-    features[DC_BUSY_VM] = float(np.clip(busy_vm_fraction, 0.0, 1.0))
-    features[DC_COST_PER_BW] = clip_norm(cost_per_bw, 1e-9)
-    features[DC_UPLOAD_DELAY] = log_norm(upload_delay_ms, 10_000.0)
-    features[DC_DOWNLOAD_DELAY] = log_norm(download_delay_ms, 10_000.0)
-    features[DC_PROCESSING_TIME] = log_norm(processing_time_ms, 60_000.0)
+    features[DC_EDGE] = 1.0 if is_edge else 0.0
+    features[DC_CLOUD] = 0.0 if is_edge else 1.0
+    features[DC_ID] = dc_id / 8.0
+    if candidate is not None:
+        features[DC_ESTIMATED_LATENCY] = reference_norm(candidate["estimatedLatencyMs"], latency_reference_ms)
+        features[DC_ESTIMATED_COST] = reference_norm(candidate["estimatedCost"], cost_reference)
     return features
 
 
@@ -174,8 +130,10 @@ def build_graph_obs(state: dict, num_edge_dc: int = 8, num_cloud_dc: int = 1) ->
     budget = state.get("budget", {})
     queue = state.get("queue", {})
 
-    edge_vms = cluster.get("edgeVms", [])
-    cloud_vms = cluster.get("cloudVms", [])
+    candidates = {(int(dc["tier"]), int(dc["dcId"])): dc
+                  for dc in state.get("candidateDcs", [])}
+    latency_reference_ms = float(budget.get("latencyReferenceMs", 0.0)) or 10_000.0
+    cost_reference = float(budget.get("costReference", 0.0)) or 0.001
 
     node_features = np.zeros((num_nodes, NUM_NODE_FEATURES), dtype=np.float32)
     adjacency = np.eye(num_nodes, dtype=np.float32)  # self-loops
@@ -185,7 +143,10 @@ def build_graph_obs(state: dict, num_edge_dc: int = 8, num_cloud_dc: int = 1) ->
 
     for dc_id in range(num_edge_dc):
         node_idx = dc_id + 1
-        node_features[node_idx, :NUM_NODE_CONTENT_FEATURES] = dc_node_features(edge_vms, dc_id, is_edge=True)
+        node_features[node_idx, :NUM_NODE_CONTENT_FEATURES] = dc_node_features(
+            dc_id, is_edge=True, candidate=candidates.get((0, dc_id)),
+            latency_reference_ms=latency_reference_ms,
+            cost_reference=cost_reference)
         node_features[node_idx, NUM_NODE_CONTENT_FEATURES:] = ROLE_DC
         adjacency[task_idx, node_idx] = 1.0
         adjacency[node_idx, task_idx] = 1.0
@@ -193,7 +154,10 @@ def build_graph_obs(state: dict, num_edge_dc: int = 8, num_cloud_dc: int = 1) ->
         adjacency[node_idx, global_idx] = 1.0
 
     cloud_node_idx = num_edge_dc + 1
-    node_features[cloud_node_idx, :NUM_NODE_CONTENT_FEATURES] = dc_node_features(cloud_vms, 0, is_edge=False)
+    node_features[cloud_node_idx, :NUM_NODE_CONTENT_FEATURES] = dc_node_features(
+        0, is_edge=False, candidate=candidates.get((1, 0)),
+        latency_reference_ms=latency_reference_ms,
+        cost_reference=cost_reference)
     node_features[cloud_node_idx, NUM_NODE_CONTENT_FEATURES:] = ROLE_DC
     adjacency[task_idx, cloud_node_idx] = 1.0
     adjacency[cloud_node_idx, task_idx] = 1.0
@@ -238,7 +202,7 @@ class GNNExtractor(BaseFeaturesExtractor):
     GNN-based feature extractor for SB3 MaskablePPO.
 
     Takes flattened graph observation (node_features + adjacency) and returns
-    a feature vector by concatenating task, mean-DC, and global node embeddings.
+    task, individual DC, and global node embeddings.
 
     Usage in rl_agent.py:
         policy_kwargs = dict(
@@ -267,8 +231,8 @@ class GNNExtractor(BaseFeaturesExtractor):
         self.num_nodes = self.num_dc + 2
         self.hidden_dim = hidden_dim
 
-        # Output: [task_h | mean_dc_h | global_h] = 3 × hidden_dim
-        features_dim = hidden_dim * 3
+        # Output: [task_h | dc_0_h | ... | dc_8_h | global_h]
+        features_dim = hidden_dim * self.num_nodes
         super().__init__(observation_space, features_dim=features_dim)
 
         self.input_proj = nn.Linear(NUM_NODE_FEATURES, hidden_dim)
@@ -298,7 +262,7 @@ class GNNExtractor(BaseFeaturesExtractor):
             node_embeddings = layer(node_embeddings, normalized_adjacency)
 
         task_embedding = node_embeddings[:, 0, :]  # task node
-        dc_embedding = node_embeddings[:, 1:self.num_dc + 1, :].mean(1)  # mean over DC nodes
         global_embedding = node_embeddings[:, -1, :]  # global node
 
-        return torch.cat([task_embedding, dc_embedding, global_embedding], dim=-1)
+        dc_embeddings = node_embeddings[:, 1:self.num_dc + 1, :].flatten(start_dim=1)
+        return torch.cat([task_embedding, dc_embeddings, global_embedding], dim=-1)

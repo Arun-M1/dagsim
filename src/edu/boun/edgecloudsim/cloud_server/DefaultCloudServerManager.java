@@ -15,6 +15,7 @@ import java.util.LinkedList;
 import java.util.List;
 
 import edu.boun.edgecloudsim.dagsim.scheduling.SingleTaskCloudletScheduler;
+import edu.boun.edgecloudsim.dagsim.ProcessingDatacenter;
 import org.cloudbus.cloudsim.Datacenter;
 import org.cloudbus.cloudsim.DatacenterCharacteristics;
 import org.cloudbus.cloudsim.Host;
@@ -105,7 +106,7 @@ public class DefaultCloudServerManager extends CloudServerManager {
 
 				// Create cloud VM with configured parameters
 				CloudVM vm = new CloudVM(vmCounter, brokerId, mips, numOfCores, ram, bandwidth, storage, vmm,
-						new SingleTaskCloudletScheduler());
+						new SingleTaskCloudletScheduler(SimSettings.getInstance().useExactCompletionUpdates()));
 				vmList.get(i).add(vm);
 				vmCounter++;
 			}
@@ -149,10 +150,11 @@ public class DefaultCloudServerManager extends CloudServerManager {
 		String arch = "x86";
 		String os = "Linux";
 		String vmm = "Xen";
-		double costPerBw = 0;
-		double costPerSec = 0;
-		double costPerMem = 0;
-		double costPerStorage = 0;
+		SimSettings settings = SimSettings.getInstance();
+		double costPerBw = settings.getCloudCostPerBw();
+		double costPerSec = settings.getCloudCostPerSec();
+		double costPerMem = settings.getCloudCostPerMem();
+		double costPerStorage = settings.getCloudCostPerStorage();
 
 		List<Host> hostList = createHosts();
 
@@ -169,16 +171,11 @@ public class DefaultCloudServerManager extends CloudServerManager {
 		Datacenter datacenter = null;
 
 		VmAllocationPolicy vm_policy = getVmAllocationPolicy(hostList, index);
-		datacenter = new Datacenter(name, characteristics, vm_policy, storageList, 0);
+		datacenter = new ProcessingDatacenter(name, characteristics, vm_policy, storageList, 0,
+				settings.getDatacenterProcessingUpdateMode());
 
-		// Register cloud datacenter costs in SimSettings
-		// Using realistic public cloud pricing (e.g., $0.75/hour for GPU compute and
-		// low egress)
 		SimSettings.datacenterCosts.put(datacenter.getId(), new Double[] {
-				0.00000000000, // costPerBw ($0.09 per GB)
-				0.000138888889, // costPerSec ($0.50 per hour)
-				0.0, // costPerMem
-				0.0 // costPerStorage
+				costPerBw, costPerSec, costPerMem, costPerStorage
 		});
 
 		return datacenter;

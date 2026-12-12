@@ -14,6 +14,8 @@ public class TaskContext {
     public double gpuMemoryMb;
     public double gpuUtilizationPercent;
     public double cpuMemoryMb;
+    public long inputBytes;
+    public long outputBytes;
     
     // Timing
     public double readyTimeMs; // When task became ready

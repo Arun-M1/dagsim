@@ -108,6 +108,11 @@ public class SimSettings {
 	private double MIPS_FOR_CLOUD_VM; // Processing power (MIPS)
 	private int RAM_FOR_CLOUD_VM; // Memory allocation (MB)
 	private int STORAGE_FOR_CLOUD_VM; // Storage allocation (Bytes)
+	private double cloudCostPerSec;
+	private double cloudCostMultiplierVsEdge;
+	private double cloudCostPerBw;
+	private double cloudCostPerMem;
+	private double cloudCostPerStorage;
 	private double ALIBABA_MIPS; // Reference CPU speed used to convert Alibaba-derived durations to MI
 
 	// Edge VM resource configuration parameters
@@ -122,6 +127,14 @@ public class SimSettings {
 	private String MOBILITY_MODEL;
 	private String RL_SERVICE_URL;
 	private String RL_REWARD_MODE;
+	private String DATACENTER_PROCESSING_UPDATE_MODE;
+	private String RL_REWARD_NORMALIZATION;
+	private double RL_LATENCY_REFERENCE_MS;
+	private double RL_COST_REFERENCE;
+	private double RL_LATENCY_MEAN_MS;
+	private double RL_LATENCY_STD_MS;
+	private double RL_COST_MEAN;
+	private double RL_COST_STD;
 	private String DAG_INPUT_PATH;
 	private int RL_HTTP_TIMEOUT_MS;
 	private boolean RL_TRAINING_MODE;
@@ -151,6 +164,10 @@ public class SimSettings {
 	// Optional RNG seed for deterministic simulations
 	private long rngSeed;
 	private boolean rngSeedSet = false;
+	private long dagOrderSeed;
+	private boolean dagOrderSeedSet = false;
+	private int preloadTasks;
+	private Long preloadSeed;
 
 	/**
 	 * Application task lookup table storing parameters for each application type
@@ -263,6 +280,11 @@ public class SimSettings {
 			MIPS_FOR_CLOUD_VM = Double.parseDouble(prop.getProperty("mips_for_cloud_vm"));
 			RAM_FOR_CLOUD_VM = Integer.parseInt(prop.getProperty("ram_for_cloud_vm"));
 			STORAGE_FOR_CLOUD_VM = Integer.parseInt(prop.getProperty("storage_for_cloud_vm"));
+			cloudCostPerSec = readCloudRate(prop, "cloud_cost_per_sec", "0.00020831143084136", true);
+			cloudCostMultiplierVsEdge = readCloudRate(prop, "cloud_cost_multiplier_vs_edge", "0.33", false);
+			cloudCostPerBw = readCloudRate(prop, "cloud_cost_per_bw", "0", false);
+			cloudCostPerMem = readCloudRate(prop, "cloud_cost_per_mem", "0", false);
+			cloudCostPerStorage = readCloudRate(prop, "cloud_cost_per_storage", "0", false);
 			ALIBABA_MIPS = Double.parseDouble(prop.getProperty("alibaba_mips", "100"));
 
 			RAM_FOR_VM = Integer.parseInt(prop.getProperty("ram_for_mobile_vm"));
@@ -277,8 +299,18 @@ public class SimSettings {
 			RL_SERVICE_URL = prop.getProperty("rl_service_url",
 					prop.getProperty("rl_server_url", "http://localhost:8000"));
 			RL_REWARD_MODE = prop.getProperty("rl_reward_mode", "actual").trim().toLowerCase();
+			DATACENTER_PROCESSING_UPDATE_MODE = prop.getProperty(
+					"datacenter_processing_update_mode", "stock").trim().toLowerCase();
+			if (!"stock".equals(DATACENTER_PROCESSING_UPDATE_MODE)
+					&& !"ungated".equals(DATACENTER_PROCESSING_UPDATE_MODE)
+					&& !"exact_completion".equals(DATACENTER_PROCESSING_UPDATE_MODE)) {
+				throw new IllegalArgumentException("datacenter_processing_update_mode must be stock, ungated, or exact_completion");
+			}
 			DAG_INPUT_PATH = prop.getProperty("dag_input_path", "").trim();
-			RL_HTTP_TIMEOUT_MS = Integer.parseInt(prop.getProperty("http_timeout_ms", "5000"));
+			RL_HTTP_TIMEOUT_MS = Integer.parseInt(prop.getProperty("http_timeout_ms", "120000"));
+			if (RL_HTTP_TIMEOUT_MS <= 0) {
+				throw new IllegalArgumentException("http_timeout_ms must be positive");
+			}
 			RL_TRAINING_MODE = Boolean.parseBoolean(prop.getProperty("training_mode", "true"));
 			RL_ALPHA_L = Double.parseDouble(prop.getProperty("alpha_l", "1.0"));
 			RL_ALPHA_C = Double.parseDouble(prop.getProperty("alpha_c", "1.0"));
@@ -288,6 +320,23 @@ public class SimSettings {
 			RL_LATENCY_MAX_MS = Double.parseDouble(prop.getProperty("latency_max_ms", "-1.0"));
 			RL_COST_MIN = Double.parseDouble(prop.getProperty("cost_min", "0.0"));
 			RL_COST_MAX = Double.parseDouble(prop.getProperty("cost_max", "-1.0"));
+			RL_REWARD_NORMALIZATION = prop.getProperty("rl_reward_normalization", "minmax").trim().toLowerCase();
+			if (!"minmax".equals(RL_REWARD_NORMALIZATION) && !"soft_saturation".equals(RL_REWARD_NORMALIZATION)
+					&& !"zscore".equals(RL_REWARD_NORMALIZATION) && !"linear".equals(RL_REWARD_NORMALIZATION)) {
+				throw new IllegalArgumentException("Unsupported reward normalization mode: " + RL_REWARD_NORMALIZATION);
+			}
+			boolean usesRewardReference = "soft_saturation".equals(RL_REWARD_NORMALIZATION)
+					|| "linear".equals(RL_REWARD_NORMALIZATION);
+			RL_LATENCY_REFERENCE_MS = usesRewardReference
+					? positiveRewardSetting(prop, "latency_reference_ms") : 0.0;
+			RL_COST_REFERENCE = usesRewardReference
+					? positiveRewardSetting(prop, "cost_reference") : 0.0;
+			RL_LATENCY_MEAN_MS = Double.parseDouble(prop.getProperty("latency_mean_ms", "0.0"));
+			RL_COST_MEAN = Double.parseDouble(prop.getProperty("cost_mean", "0.0"));
+			RL_LATENCY_STD_MS = "zscore".equals(RL_REWARD_NORMALIZATION)
+					? positiveRewardSetting(prop, "latency_std_ms") : 1.0;
+			RL_COST_STD = "zscore".equals(RL_REWARD_NORMALIZATION)
+					? positiveRewardSetting(prop, "cost_std") : 1.0;
 			RL_CLIP_NORMALIZED_REWARD = Boolean.parseBoolean(prop.getProperty("clip_normalized_reward", "true"));
 			RL_B_COST = Double.parseDouble(prop.getProperty("b_cost", "100.0"));
 			RL_BUDGET_PENALTY = Double.parseDouble(prop.getProperty("budget_penalty", "-1.0"));
@@ -327,6 +376,25 @@ public class SimSettings {
 				rngSeedSet = false;
 			}
 
+			String dagOrderSeedProp = prop.getProperty("dag_order_seed");
+			if (dagOrderSeedProp != null && !dagOrderSeedProp.trim().isEmpty()) {
+				try {
+					dagOrderSeed = Long.parseLong(dagOrderSeedProp.trim());
+					dagOrderSeedSet = true;
+				} catch (NumberFormatException e) {
+					dagOrderSeedSet = false;
+				}
+			} else {
+				dagOrderSeedSet = false;
+			}
+
+			preloadTasks = Integer.parseInt(prop.getProperty("preload_tasks", "0"));
+			if (preloadTasks < 0) {
+				throw new IllegalArgumentException("preload_tasks must be nonnegative");
+			}
+			String preloadSeedProp = prop.getProperty("preload_seed");
+			preloadSeed = preloadSeedProp == null ? null : Long.valueOf(preloadSeedProp.trim());
+
 		} catch (IOException ex) {
 			ex.printStackTrace();
 		} finally {
@@ -345,6 +413,18 @@ public class SimSettings {
 		return result;
 	}
 
+	private static double positiveRewardSetting(Properties properties, String key) {
+		String raw = properties.getProperty(key);
+		if (raw == null) {
+			throw new IllegalArgumentException("Missing reward normalization setting: " + key);
+		}
+		double value = Double.parseDouble(raw);
+		if (!Double.isFinite(value) || value <= 0.0) {
+			throw new IllegalArgumentException("Reward normalization setting must be finite and positive: " + key);
+		}
+		return value;
+	}
+
 	/**
 	 * Returns true if an RNG seed was provided in the configuration.
 	 */
@@ -357,6 +437,22 @@ public class SimSettings {
 	 */
 	public long getRngSeed() {
 		return rngSeed;
+	}
+
+	public boolean hasDagOrderSeed() {
+		return dagOrderSeedSet;
+	}
+
+	public long getDagOrderSeed() {
+		return dagOrderSeed;
+	}
+
+	public int getPreloadTasks() {
+		return preloadTasks;
+	}
+
+	public long getPreloadSeed() {
+		return preloadSeed != null ? preloadSeed : (dagOrderSeedSet ? dagOrderSeed : (rngSeedSet ? rngSeed : 0));
 	}
 
 	/**
@@ -573,6 +669,42 @@ public class SimSettings {
 		return MIPS_FOR_CLOUD_VM;
 	}
 
+	private static double readCloudRate(Properties properties, String key, String fallback, boolean allowNegative) {
+		double rate = Double.parseDouble(properties.getProperty(key, fallback));
+		if (!Double.isFinite(rate) || (!allowNegative && rate < 0)) {
+			throw new IllegalArgumentException("Invalid cloud cost setting: " + key);
+		}
+		return rate;
+	}
+
+	public double getCloudCostPerSec() {
+		if (cloudCostPerSec >= 0) {
+			return cloudCostPerSec;
+		}
+		NodeList datacenters = edgeDevicesDoc.getElementsByTagName("datacenter");
+		if (datacenters.getLength() == 0) {
+			throw new IllegalStateException("Cannot derive cloud compute cost without edge datacenters");
+		}
+		double sum = 0;
+		for (int i = 0; i < datacenters.getLength(); i++) {
+			Element dc = (Element) datacenters.item(i);
+			sum += Double.parseDouble(dc.getElementsByTagName("costPerSec").item(0).getTextContent().trim());
+		}
+		return (sum / datacenters.getLength()) * cloudCostMultiplierVsEdge;
+	}
+
+	public double getCloudCostPerBw() {
+		return cloudCostPerBw;
+	}
+
+	public double getCloudCostPerMem() {
+		return cloudCostPerMem;
+	}
+
+	public double getCloudCostPerStorage() {
+		return cloudCostPerStorage;
+	}
+
 	/**
 	 * Returns the reference CPU speed used to convert dataset task durations to MI.
 	 */
@@ -656,6 +788,34 @@ public class SimSettings {
 		return "estimated".equalsIgnoreCase(RL_REWARD_MODE);
 	}
 
+	public String getRlRewardNormalization() {
+		return RL_REWARD_NORMALIZATION;
+	}
+
+	public double getRlLatencyReferenceMs() {
+		return RL_LATENCY_REFERENCE_MS;
+	}
+
+	public double getRlCostReference() {
+		return RL_COST_REFERENCE;
+	}
+
+	public double getRlLatencyMeanMs() {
+		return RL_LATENCY_MEAN_MS;
+	}
+
+	public double getRlLatencyStdMs() {
+		return RL_LATENCY_STD_MS;
+	}
+
+	public double getRlCostMean() {
+		return RL_COST_MEAN;
+	}
+
+	public double getRlCostStd() {
+		return RL_COST_STD;
+	}
+
 	public String getDagInputPath() {
 		return DAG_INPUT_PATH;
 	}
@@ -666,6 +826,18 @@ public class SimSettings {
 
 	public boolean getRlTrainingMode() {
 		return RL_TRAINING_MODE;
+	}
+
+	public boolean useUngatedDatacenterUpdates() {
+		return "ungated".equals(DATACENTER_PROCESSING_UPDATE_MODE);
+	}
+
+	public boolean useExactCompletionUpdates() {
+		return "exact_completion".equals(DATACENTER_PROCESSING_UPDATE_MODE);
+	}
+
+	public String getDatacenterProcessingUpdateMode() {
+		return DATACENTER_PROCESSING_UPDATE_MODE;
 	}
 
 	public double getRlAlphaL() {

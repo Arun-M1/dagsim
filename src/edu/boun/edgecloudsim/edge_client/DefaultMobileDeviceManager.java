@@ -305,6 +305,9 @@ public class DefaultMobileDeviceManager extends MobileDeviceManager {
 			double WanDelay = networkModel.getUploadDelay(task.getMobileDeviceId(), nextHopId, task);
 
 			if (WanDelay > 0) {
+				if (!reserveBeforeUpload(task, nextHopId, WanDelay)) {
+					return;
+				}
 				// Start network upload and schedule task arrival after delay
 				networkModel.uploadStarted(currentLocation, nextHopId);
 				SimLogger.getInstance().taskStarted(task.getCloudletId(), CloudSim.clock());
@@ -323,6 +326,9 @@ public class DefaultMobileDeviceManager extends MobileDeviceManager {
 			double edgeDelay = networkModel.getUploadDelay(task.getMobileDeviceId(), dest, task);
 
 			if (edgeDelay > 0) {
+				if (!reserveBeforeUpload(task, nextHopId, edgeDelay)) {
+					return;
+				}
 				// Start network upload and schedule task arrival after delay
 				networkModel.uploadStarted(currentLocation, dest);
 				SimLogger.getInstance().taskStarted(task.getCloudletId(), CloudSim.clock());
@@ -341,6 +347,35 @@ public class DefaultMobileDeviceManager extends MobileDeviceManager {
 		}
 	}
 
+	private boolean reserveBeforeUpload(Task task, int datacenterId, double uploadDelaySec) {
+		DagRuntimeManager drm = DagRuntimeManager.getInstance();
+		if (drm == null || !drm.estimatesBeforeUpload()) {
+			return true;
+		}
+
+		Vm vm = SimManager.getInstance().getEdgeOrchestrator().getVmToOffload(task, datacenterId);
+		if (vm == null) {
+			SimLogger.getInstance().rejectedDueToVMCapacity(task.getCloudletId(), CloudSim.clock(),
+					getVmTypeForDatacenter(datacenterId));
+			notifyDagTaskFailed(task);
+			return false;
+		}
+
+		assignVm(task, vm, datacenterId);
+		NetworkModel network = SimManager.getInstance().getNetworkModel();
+		drm.recordEstimatedReward(task, vm.getMips(), vm.getCloudletScheduler().getCloudletExecList().size(),
+				uploadDelaySec, getEstimatedDownloadDelay(network, task),
+				(CloudSim.clock() + uploadDelaySec) * 1000.0);
+		return true;
+	}
+
+	private void assignVm(Task task, Vm vm, int datacenterId) {
+		task.setAssociatedDatacenterId(datacenterId == SimSettings.CLOUD_DATACENTER_ID
+				? SimSettings.CLOUD_DATACENTER_ID : vm.getHost().getDatacenter().getId());
+		task.setAssociatedHostId(vm.getHost().getId());
+		task.setAssociatedVmId(vm.getId());
+	}
+
 	/**
 	 * Submits a task to a specific VM in the designated datacenter.
 	 * Handles VM selection, resource assignment, and task binding.
@@ -350,6 +385,13 @@ public class DefaultMobileDeviceManager extends MobileDeviceManager {
 	 * @param datacenterId The target datacenter ID (cloud or edge)
 	 */
 	private void submitTaskToVm(Task task, double delay, int datacenterId) {
+		DagRuntimeManager drm = DagRuntimeManager.getInstance();
+		if (drm != null && drm.hasEstimatedReward(task)) {
+			// Keep the VM and reservation committed before this input transfer began.
+			uploadDelayByTaskId.remove(task.getCloudletId());
+			schedule(getId(), delay, ASSIGNED_VM_SUBMIT, task);
+			return;
+		}
 		// Use orchestrator to select appropriate VM for this task
 		Vm selectedVM = SimManager.getInstance().getEdgeOrchestrator().getVmToOffload(task, datacenterId);
 
@@ -357,20 +399,12 @@ public class DefaultMobileDeviceManager extends MobileDeviceManager {
 			NetworkModel networkModel = SimManager.getInstance().getNetworkModel();
 			int activeCloudletsBeforeSubmit = selectedVM.getCloudletScheduler().getCloudletExecList().size();
 
-			// Associate task with the selected datacenter
-			if (datacenterId == SimSettings.CLOUD_DATACENTER_ID)
-				task.setAssociatedDatacenterId(SimSettings.CLOUD_DATACENTER_ID);
-			else
-				task.setAssociatedDatacenterId(selectedVM.getHost().getDatacenter().getId());
-
-			// Save resource assignment information
-			task.setAssociatedHostId(selectedVM.getHost().getId());
-			task.setAssociatedVmId(selectedVM.getId());
+			assignVm(task, selectedVM, datacenterId);
 
 			double uploadDelaySec = uploadDelayByTaskId.remove(task.getCloudletId());
 			double estimatedDownloadDelaySec = getEstimatedDownloadDelay(networkModel, task);
 			if (DagRuntimeManager.getInstance() != null) {
-				DagRuntimeManager.getInstance().recordEstimatedReward(task,
+				DagRuntimeManager.getInstance().recordRewardAtArrival(task,
 						selectedVM.getMips(), activeCloudletsBeforeSubmit, uploadDelaySec,
 						estimatedDownloadDelaySec);
 			}

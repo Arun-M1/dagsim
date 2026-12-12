@@ -3,7 +3,8 @@ from redis_bridge import redis_bridge
 
 app = Flask(__name__)
 
-timeout_seconds = 120
+# Redis uses zero for an unlimited wait, including while PPO is updating.
+action_timeout_seconds = 0
 
 
 @app.route("/act", methods=["POST"])
@@ -16,7 +17,7 @@ def get_action():
     request_id = redis_bridge.push_act_request(state, action_mask)
 
     try:
-        action_json = redis_bridge.pop_action(timeout_seconds)
+        action_json = redis_bridge.pop_action(action_timeout_seconds)
     except TimeoutError as e:
         return jsonify({"error": str(e)}), 500
 

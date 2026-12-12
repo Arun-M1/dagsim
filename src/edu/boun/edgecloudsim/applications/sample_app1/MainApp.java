@@ -130,6 +130,8 @@ public class MainApp {
 				
 						// Initialize the CloudSim library with simulation parameters
 						CloudSim.init(num_user, calendar, trace_flag, 0.01);
+						SimLogger.printLine("Datacenter processing updates: "
+								+ SS.getDatacenterProcessingUpdateMode());
 						
 						// Create EdgeCloudSim scenario factory with current parameters
 						ScenarioFactory sampleFactory = new SampleScenarioFactory(j,SS.getSimulationTime(), orchestratorPolicy, simScenario);

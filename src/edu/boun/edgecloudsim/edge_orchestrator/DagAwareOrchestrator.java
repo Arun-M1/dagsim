@@ -114,6 +114,8 @@ public class DagAwareOrchestrator extends EdgeOrchestrator {
         context.taskType = SimSettings.getInstance().getTaskName(task.getTaskType());
         context.lengthMI = task.getCloudletLength();
         context.cpuMemoryMb = SimSettings.getInstance().getRamForMobileVM(); // Approximation
+        context.inputBytes = task.getCloudletFileSize();
+        context.outputBytes = task.getCloudletOutputSize();
         context.gpuMemoryMb = 0; // Default
         context.gpuUtilizationPercent = 0;
         context.readyTimeMs = task.getSubmissionTime() * 1000.0;
@@ -121,6 +123,11 @@ public class DagAwareOrchestrator extends EdgeOrchestrator {
 
         // Build Cluster State snippet
         ClusterState state = buildClusterStateSnapshot(task);
+
+        DagRuntimeManager drm = DagRuntimeManager.getInstance();
+        if (drm != null) {
+            drm.recordQueueSnapshot(context.dagId, context.taskId, state);
+        }
 
         return schedulingPolicy.decide(context, state);
     }
@@ -147,6 +154,7 @@ public class DagAwareOrchestrator extends EdgeOrchestrator {
             for (int vmIdx = 0; vmIdx < edgeVms.size(); vmIdx++) {
                 EdgeVM curEdgeVm = edgeVms.get(vmIdx);
                 ClusterState.VMInfo vmInfo = new ClusterState.VMInfo(curEdgeVm.getId(), dc, PlacementDecision.TIER_EDGE, curEdgeVm.getMips());
+                vmInfo.ramMb = curEdgeVm.getRam();
                 vmInfo.queuedTaskCount = curEdgeVm.getCloudletScheduler().getCloudletExecList().size();
                 vmInfo.waitingTaskCount = curEdgeVm.getCloudletScheduler().getCloudletWaitingList().size();
                 vmInfo.totalTaskCount = vmInfo.queuedTaskCount + vmInfo.waitingTaskCount;
@@ -169,6 +177,7 @@ public class DagAwareOrchestrator extends EdgeOrchestrator {
         for (int vmIdx = 0; vmIdx < cloudVms.size(); vmIdx++) {
             CloudVM curCloudVm = cloudVms.get(vmIdx);
             ClusterState.VMInfo vmInfo = new ClusterState.VMInfo(curCloudVm.getId(), 0, PlacementDecision.TIER_CLOUD, curCloudVm.getMips());
+            vmInfo.ramMb = curCloudVm.getRam();
             vmInfo.queuedTaskCount = curCloudVm.getCloudletScheduler().getCloudletExecList().size();
             vmInfo.waitingTaskCount = curCloudVm.getCloudletScheduler().getCloudletWaitingList().size();
             vmInfo.totalTaskCount = vmInfo.queuedTaskCount + vmInfo.waitingTaskCount;
@@ -221,6 +230,8 @@ public class DagAwareOrchestrator extends EdgeOrchestrator {
         }
         vmInfo.costPerBw = costs.length > 0 && costs[0] != null ? costs[0] : 0.0;
         vmInfo.costPerSec = costs.length > 1 && costs[1] != null ? costs[1] : 0.0;
+        vmInfo.costPerMem = costs.length > 2 && costs[2] != null ? costs[2] : 0.0;
+        vmInfo.costPerStorage = costs.length > 3 && costs[3] != null ? costs[3] : 0.0;
     }
 
     @Override
