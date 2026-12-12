@@ -73,5 +73,7 @@ coverage.xml
 *.tmp
 *.bak
 
-/scripts/output/
+# Experiment outputs, including archived output directories
+/scripts/output*/
+/scripts/dag_app/output*/
 misc/
